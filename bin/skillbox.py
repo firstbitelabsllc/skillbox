@@ -1397,14 +1397,27 @@ def cmd_update(sources, dry):
                 print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'git fetch failed'}")
                 failures += 1
                 continue
-            r = subprocess.run(["git", "-C", str(root), "diff", "--stat", "HEAD..@{u}", "--", "*SKILL.md"],
+            name = upstream.stdout.strip()
+            counts = subprocess.run(["git", "-C", str(root), "rev-list", "--left-right", "--count", "HEAD...@{u}"],
+                                    capture_output=True, text=True)
+            r = subprocess.run(["git", "-C", str(root), "diff", "--stat", "HEAD...@{u}"],
                                capture_output=True, text=True)
-            if r.returncode != 0:
-                out = (r.stderr or r.stdout).strip()
+            if counts.returncode != 0 or r.returncode != 0 or len(counts.stdout.split()) != 2:
+                out = (r.stderr or counts.stderr).strip()
                 print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'upstream comparison failed'}")
                 failures += 1
+                continue
+            ahead, behind = (int(value) for value in counts.stdout.split())
+            if ahead and behind:
+                print(f"{src['id']}: update failed: {ahead} commit(s) ahead and {behind} behind {name}; "
+                      "cannot fast-forward")
+                failures += 1
+            elif behind:
+                print(f"{src['id']}: {behind} commit(s) behind {name}\n{r.stdout.rstrip()}")
+            elif ahead:
+                print(f"{src['id']}: {ahead} commit(s) ahead of {name}; nothing to pull")
             else:
-                print(f"{src['id']}: {r.stdout.strip() or 'up to date'}")
+                print(f"{src['id']}: up to date")
         else:
             r = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"],
                                capture_output=True, text=True)
