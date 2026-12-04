@@ -39,7 +39,7 @@ skillbox source add <id> <path>     register a local source repo (e.g. a teammat
 skillbox diff <name> | log <name>   the skill folder's uncommitted diff / commit history
 skillbox doctor [--json] [--strict] check mounts and Git source health; strict also refuses unmanaged/shadowed/non-Git sources
 skillbox sync [--no-pull]           pull Git sources by default, then relink/prune only if every update succeeds
-skillbox update [--dry-run]         pull Git sources; --dry-run fetches and previews SKILL.md diffs; failures exit nonzero
+skillbox update [--dry-run]         pull Git sources; --dry-run fetches and lists the commits and files a pull would bring; failures, including a diverged source, exit nonzero
 ```
 
 Skillbox does not keep a provenance registry for runtime-root symlinks. `add` and `sync` may replace any symlink occupying a configured `<root>/<name>` slot when its target differs, and `rm` may unlink any symlink in the named slot. A real file or directory is refused and left untouched. `sync` prunes a dangling link only when its target is inside a configured source and that source's configured path still exists; unrelated dangling links in a runtime root are preserved.
