@@ -3,14 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Skillbox — One skill folder. Every tool.</title>
+    <title>Skillbox | One skill folder. Every agent runtime.</title>
     <meta
       name="description"
-      content="Link one skill folder into Claude Code, Codex, and Cursor. Edit the source once; every tool reads the same files."
+      content="Link one Git-backed SKILL.md folder into Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes with fail-closed preflight and atomic POSIX safety."
     />
     <meta
       property="og:title"
-      content="Skillbox — One skill folder. Every tool."
+      content="Skillbox | One skill folder. Every agent runtime."
+    />
+    <meta
+      property="og:description"
+      content="Deterministic, zero-dependency local skill manager for Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes."
     />
     <meta property="og:image" content="https://firstbitelabsllc.github.io/skillbox/cover.png" />
     <meta property="og:url" content="https://firstbitelabsllc.github.io/skillbox/" />
@@ -26,32 +30,40 @@
       :root {
         color-scheme: light;
         --paper: #f4f2eb;
-        --ink: #203b44;
-        --muted: #4c646b;
+        --surface: #eceae1;
+        --ink: #18313a;
+        --muted: #486169;
         --accent: #286477;
+        --border: #c8d2d3;
+        --code-bg: #18313a;
+        --code-ink: #f4f2eb;
+        --code-muted: #9eb9c2;
       }
       * {
         box-sizing: border-box;
       }
+      html {
+        scroll-behavior: smooth;
+      }
       body {
         margin: 0;
         font:
-          18px/1.65 Space,
+          17px/1.65 Space,
+          system-ui,
+          -apple-system,
           sans-serif;
         background: var(--paper);
         color: var(--ink);
-      }
-      html {
-        scroll-behavior: smooth;
+        border-top: 5px solid var(--accent);
       }
       ::selection {
         background: #b5d7df;
         color: var(--ink);
       }
       main {
-        max-width: 1160px;
+        max-width: 1120px;
         margin: auto;
-        padding: 28px 48px 56px;
+        padding: 28px 44px 64px;
       }
       header,
       footer {
@@ -63,16 +75,21 @@
       header {
         font-size: 15px;
       }
+      nav {
+        display: flex;
+        gap: 20px;
+        flex-wrap: wrap;
+      }
       .brand {
         display: flex;
         align-items: center;
         font-size: 20px;
         font-weight: 600;
-        gap: 8px;
+        gap: 10px;
       }
       .brand img {
-        width: 56px;
-        
+        width: 44px;
+        height: auto;
       }
       a {
         color: inherit;
@@ -83,107 +100,172 @@
       }
       a:focus-visible {
         outline: 3px solid var(--accent);
-        outline-offset: 6px;
+        outline-offset: 4px;
+      }
+      .hero {
+        margin-top: 56px;
+      }
+      .eyebrow {
+        display: inline-block;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--muted);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 4px 14px;
+        margin-bottom: 20px;
       }
       h1 {
-        font-size: clamp(52px, 7vw, 84px);
-        font-weight: 500;
+        font-size: clamp(44px, 6.5vw, 76px);
+        font-weight: 600;
         letter-spacing: -0.04em;
-        line-height: 1.05;
+        line-height: 1.04;
         text-wrap: balance;
-        margin: 64px 0 24px;
+        margin: 0 0 22px;
       }
       .lead {
-        font-size: 22px;
-        max-width: 52ch;
+        font-size: 21px;
+        max-width: 58ch;
         color: var(--muted);
         margin: 0 0 28px;
+      }
+      .actions {
+        display: flex;
+        gap: 14px;
+        flex-wrap: wrap;
+        align-items: center;
       }
       .action {
         display: inline-block;
         background: var(--ink);
         color: var(--paper);
-        padding: 12px 24px;
-        border-radius: 5px;
+        padding: 12px 22px;
+        border-radius: 6px;
         text-decoration: none;
-        font-size: 16px;
+        font-size: 15px;
+        font-weight: 500;
       }
       .action:hover {
         background: var(--accent);
         color: var(--paper);
       }
-      figure {
-        margin: 48px 0 0;
-      }
-      video {
-        width: 100%;
-        display: block;
-        border: 1px solid #c6cfcf;
-        border-radius: 8px;
-      }
-      figcaption {
-        font-size: 14px;
-        color: var(--muted);
-        margin-top: 12px;
-      }
-      .try {
-        display: grid;
-        grid-template-columns: 1fr 1.15fr;
-        gap: 48px;
-        border-top: 1px solid #c6cfcf;
-        padding-top: 32px;
-        margin-top: 64px;
-      }
-      h2 {
-        font-size: 32px;
+      .action-secondary {
+        display: inline-block;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--ink);
+        padding: 11px 20px;
+        border-radius: 6px;
+        text-decoration: none;
+        font-size: 15px;
         font-weight: 500;
-        letter-spacing: -0.03em;
-        line-height: 1.2;
-        margin: 0 0 20px;
       }
-      .try p {
-        color: var(--muted);
-        max-width: 45ch;
-        margin: 0 0 20px;
+      .action-secondary:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .terminal {
+        margin-top: 44px;
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border-radius: 10px;
+        padding: 24px 28px;
+        overflow-x: auto;
+        box-shadow: 0 12px 32px rgba(24, 49, 58, 0.1);
+      }
+      .terminal-label {
+        font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--code-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        margin: 0 0 14px;
       }
       pre {
-        font: 14px/1.9 monospace;
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-        margin: 0 0 24px;
+        font: 14px/1.75 ui-monospace, SFMono-Regular, Menlo, monospace;
+        margin: 0;
+        white-space: pre;
+      }
+      .cmd {
+        color: #8fd3e8;
+      }
+      .dim {
+        color: var(--code-muted);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 20px;
+        margin-top: 48px;
+        padding-top: 36px;
+        border-top: 1px solid var(--border);
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 22px 24px;
+      }
+      .card h2 {
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        margin: 0 0 8px;
+      }
+      .card p {
+        margin: 0;
+        font-size: 15px;
+        color: var(--muted);
+      }
+      .runtimes {
+        margin-top: 44px;
+        padding-top: 32px;
+        border-top: 1px solid var(--border);
+      }
+      .runtimes h2 {
+        font-size: 26px;
+        font-weight: 600;
+        letter-spacing: -0.03em;
+        margin: 0 0 16px;
+      }
+      .host-list {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      .host-list li {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 12px 16px;
+      }
+      .host-list strong {
+        display: block;
+        font-size: 15px;
+      }
+      .host-list code {
+        font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--accent);
       }
       footer {
-        margin-top: 64px;
+        margin-top: 56px;
+        padding-top: 24px;
+        border-top: 1px solid var(--border);
         font-size: 14px;
         color: var(--muted);
       }
-      @media (max-width: 650px) {
+      @media (max-width: 760px) {
         main {
-          padding: 20px 24px 40px;
+          padding: 20px 22px 44px;
         }
-        header {
-          font-size: 13px;
-        }
-        .brand {
-          font-size: 18px;
-        }
-        .brand img {
-          width: 40px;
-        }
-        h1 {
-          margin-top: 44px;
-        }
-        .lead {
-          font-size: 19px;
-        }
-        figure {
-          margin-top: 32px;
-        }
-        .try {
+        .grid,
+        .host-list {
           grid-template-columns: 1fr;
-          gap: 16px;
-          margin-top: 40px;
         }
+        header,
         footer {
           align-items: flex-start;
           flex-direction: column;
@@ -200,70 +282,95 @@
   <body>
     <main>
       <header>
-        <span class="brand"><img src="icon-transparent.png" alt="" />Skillbox</span
-        ><a href="https://github.com/firstbitelabsllc/skillbox">GitHub ↗</a>
+        <span class="brand"><img src="icon-transparent.png" alt="" />Skillbox</span>
+        <nav aria-label="Primary links">
+          <a href="https://github.com/firstbitelabsllc/skillbox">GitHub</a>
+          <a href="https://github.com/firstbitelabsllc/skillbox/blob/main/docs/reference.md">Reference</a>
+          <a href="https://github.com/firstbitelabsllc/skillbox/blob/main/SECURITY.md">Security</a>
+        </nav>
       </header>
-      <h1>One skill folder.<br />Every tool.</h1>
-      <p class="lead">
-        Ask Claude Code or Codex to prove one source skill reaches both tools,
-        using temporary folders that leave your setup alone.
-      </p>
-      <a class="action" href="#try-it">Ask your coding agent</a>
-      <figure>
-        <video
-          controls
-          preload="metadata"
-          poster="skillbox-agent-demo.png"
-          aria-label="Native Claude Code Skillbox demonstration"
-        >
-          <source src="skillbox-agent-demo.mp4" type="video/mp4" />
-          <a href="skillbox-agent-demo.mp4">Watch the Claude Code demo</a>
-        </video>
-        <figcaption>
-          A native Claude Code session receives the prompt below, runs the
-          local demo, and shows one source edit reaching two temporary folders.
-          The temporary source is a plain folder, so “SOURCE-NOT-GIT” is
-          expected.
-        </figcaption>
-      </figure>
-      <section class="try" id="try-it">
-        <div>
-          <h2>See it with your coding agent.</h2>
-          <p>
-            Open a disposable clone in Claude Code or Codex. Ask it to create
-            one source skill, mount it into temporary runtime folders, edit the
-            source, and show that both links read the change.
-          </p>
-          <p>
-            Keep its manifest and state directory inside those example folders.
-            Skillbox creates links; it does not start or configure an agent.
-          </p>
-        </div>
-        <div>
-          <pre>
-Show me how Skillbox shares one skill with Claude Code and Codex. Use isolated
-example folders, edit the source, and prove both tools see the change.</pre
-          >
-          <a
-            href="https://github.com/firstbitelabsllc/skillbox#preview-the-linking-behavior"
-            >Preview the local linking demo ↗</a
-          ><br />
-          <a href="reference.md">Read the command reference</a
-          >
+
+      <section class="hero">
+        <span class="eyebrow">Python 3.11+ stdlib only · Zero dependencies · macOS &amp; Linux</span>
+        <h1>One skill folder.<br />Every agent runtime.</h1>
+        <p class="lead">
+          Keep your <code>SKILL.md</code> library in Git and symlink it deterministically into
+          Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes with fail-closed preflight
+          and atomic POSIX safety.
+        </p>
+        <div class="actions">
+          <a class="action" href="#quickstart">30-second quickstart</a>
+          <a class="action-secondary" href="https://github.com/firstbitelabsllc/skillbox">View source on GitHub</a>
         </div>
       </section>
+
+      <section class="terminal" id="quickstart" aria-label="Quickstart commands">
+        <p class="terminal-label">Quickstart</p>
+        <pre><span class="cmd">$ pipx install git+https://github.com/firstbitelabsllc/skillbox.git</span>
+<span class="cmd">$ skillbox init --source ~/src/my-skills/skills</span>
+<span class="dim">wrote ~/.skillbox/skills.toml with hosts: claude, codex, cursor, antigravity, grok, hermes</span>
+
+<span class="cmd">$ skillbox sync --no-pull</span>
+<span class="dim">sync: 18 skills resolved · linked=108 relinked=0 pruned=0 recovery-migrated=0</span>
+
+<span class="cmd">$ skillbox doctor --strict</span>
+<span class="dim">doctor: clean (18 skills across 6 runtimes)</span></pre>
+      </section>
+
+      <section class="grid" aria-label="Engineering guarantees">
+        <article class="card">
+          <h2>Fail-closed Git preflight</h2>
+          <p>
+            Before relinking or pruning, <code>sync</code> refuses dirty, detached, linked-worktree,
+            ahead, behind, diverged, or no-upstream clones so unreviewed edits never fan out quietly.
+          </p>
+        </article>
+        <article class="card">
+          <h2>Kernel no-replace safety</h2>
+          <p>
+            Mutating commands serialize on an exclusive <code>flock</code> and remove or retire slots
+            through FD-anchored <code>renameatx_np</code> / <code>renameat2</code> so real files are
+            never clobbered.
+          </p>
+        </article>
+        <article class="card">
+          <h2>Out-of-root recovery journals</h2>
+          <p>
+            <code>skillbox retire</code> parks excluded links inside private <code>0700</code> journals
+            outside every runtime root, preventing recursive compatibility loaders from reactivating them.
+          </p>
+        </article>
+        <article class="card">
+          <h2>SHA-256 parity and private scrub</h2>
+          <p>
+            <code>doctor --strict --json</code> verifies cross-runtime <code>SKILL.md</code> digests
+            across 19 failure classes, while <code>scrub</code> blocks private skills from leaking on
+            <code>promote</code>.
+          </p>
+        </article>
+      </section>
+
+      <section class="runtimes" aria-label="Supported runtimes">
+        <h2>Six runtimes, one manifest</h2>
+        <ul class="host-list">
+          <li><strong>Claude Code</strong><code>~/.claude/skills</code></li>
+          <li><strong>Codex</strong><code>~/.agents/skills</code></li>
+          <li><strong>Cursor</strong><code>~/.cursor/skills</code></li>
+          <li><strong>Antigravity</strong><code>~/.gemini/config/skills</code></li>
+          <li><strong>Grok CLI</strong><code>~/.grok/skills</code></li>
+          <li><strong>Hermes</strong><code>~/.hermes/skills</code></li>
+        </ul>
+      </section>
+
       <footer>
-        <span>One source. Fewer copies to maintain.</span
-        ><span
-          ><a
-            href="https://github.com/firstbitelabsllc/skillbox/blob/main/LICENSE"
-            >MIT license</a
-          >
+        <span>Local files. Deterministic links. Open source.</span>
+        <span>
+          <a href="https://github.com/firstbitelabsllc/skillbox/blob/main/LICENSE">MIT license</a>
           ·
-          <a href="https://github.com/firstbitelabsllc/skillbox/issues"
-            >Report a problem</a
-          ></span
-        >
+          <a href="https://github.com/firstbitelabsllc/skillbox/blob/main/CONTRIBUTING.md">Contributing</a>
+          ·
+          <a href="https://github.com/firstbitelabsllc/skillbox/issues">Issues</a>
+        </span>
       </footer>
     </main>
   </body>

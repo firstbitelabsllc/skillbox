@@ -1,40 +1,45 @@
 # Security
 
-Skillbox is a local package manager for AI-agent skill folders. Sources are paths already on your machine. It has no background fetcher or remote-catalog install path, but the explicit `update` and default `sync` commands do contact configured Git remotes.
+Skillbox is a local package manager for AI-agent skill folders. Sources are paths already on your machine. It has no background fetcher or remote-catalog install path, though the explicit `update` and default `sync` commands do contact configured Git remotes.
 
 ## Symlinks and path traversal
 
-- Skill names are a single safe path segment: letters, digits, `._-`, max 64 chars. Names with `/`, `..`, or absolute paths are refused (`require_name`).
-- Mounts are absolute symlinks from each runtime root leaf to the resolved source directory. Skillbox has no symlink-provenance registry: `add` and `sync` may replace any symlink occupying a configured `<root>/<name>` slot when its target differs.
-- `skillbox rm <name>` unlinks any symlink at that named slot, even if another tool created it. A real file or directory in the slot is refused and left untouched.
-- `sync` may prune a dangling symlink only when its target is inside a configured source and the target’s parent still exists. Dangling links outside configured sources are preserved. Source skill folders are never deleted by mount/unmount verbs.
+- Skill names are restricted to a single safe path segment: letters, digits, `.`, `_`, and `-` up to 64 characters. Names containing `/`, `..`, or absolute paths are refused by `require_name`.
+- Mounts are absolute symlinks from each configured runtime root leaf to the resolved source directory. Skillbox maintains no separate provenance database: `add` and `sync` replace any differing symlink in a configured `<root>/<name>` slot, and `rm` unlinks any symlink in that slot.
+- Real files and directories are never replaced or deleted. Runtime slot removal and retirement use directory file descriptors (`O_DIRECTORY | O_NOFOLLOW`) with macOS `renameatx_np(RENAME_EXCL)` or Linux `renameat2(RENAME_NOREPLACE)` to prevent TOCTOU clobbering by concurrent writers.
+- `sync` prunes a dangling symlink only when its target is inside a configured source for that host and that source's root directory currently exists. Unrelated dangling links are preserved, and source skill folders are never deleted by mount or unmount commands.
+
+## Cooperative locking and recovery isolation
+
+- Mutating commands acquire a private `0600` non-blocking `flock` at `$SKILLBOX_STATE_DIR/.skillbox-mutation.lock` (`O_NOFOLLOW | O_CLOEXEC`) before reading the manifest.
+- `skillbox retire` parks excluded symlinks in private `0700` journals under `$SKILLBOX_STATE_DIR/recovery` and refuses to run if that directory sits inside any configured runtime root. This prevents recursive loaders from rediscovering retired skills.
 
 ## Local manifests
 
-- The fleet map is `~/.skillbox/skills.toml` (override with `$SKILLBOX_MANIFEST` for tests).
-- `[sources.*]` entries are **local filesystem paths** only: your repos and any clone already on disk. There is no remote "install from URL" path in the CLI.
-- A malformed or missing manifest fails closed before fleet commands run. The identity-only `--version` path deliberately does not read a manifest.
+- The default manifest is `~/.skillbox/skills.toml` (overridable via `$SKILLBOX_MANIFEST`).
+- `[sources.*]` entries are **local filesystem paths** only and must be absolute after `~` expansion. Relative paths are refused.
+- Malformed or missing manifests fail closed before fleet commands run. `--version` and `--help` do not read a manifest or acquire a lock.
 
 ## Network and source trust
 
-- `update` and the default `sync` run `git pull --ff-only` for each distinct configured Git checkout. They therefore contact the checkout’s configured remote and may change its working tree through a fast-forward.
-- `update --dry-run` still runs `git fetch`. It can update remote-tracking refs, but it does not update the source working tree.
-- `sync --no-pull` skips the Git update and performs only local resolution, relinking, and pruning.
-- A mounted skill becomes immediately visible to the configured agent runtimes. Review the local source and its Git remote before mounting or updating it.
+- `update` and default `sync` run `git pull --ff-only` for each distinct Git checkout.
+- `update --dry-run` runs `git fetch` to inspect incoming commits without modifying the working tree.
+- `sync --no-pull` is strictly local and refuses declared Git sources that are missing, dirty, detached, linked worktrees, ahead, behind, diverged, or missing an upstream.
+- Mounted skills become immediately visible to configured agent runtimes. Review every local source and its Git remote before mounting or updating it.
 
 ## Private-boundary scrub
 
-Before a skill leaves a private source, Skillbox blocks promote leaks:
+Before a skill moves between repositories or prepares an org plugin manifest, Skillbox blocks private-boundary leaks:
 
 | Marker | Meaning |
-|---|---|
-| `KEEP-PRIVATE` (or related markers) in `SKILL.md` | must not promote to shared/org |
-| `.keep-private` file in the skill folder | same |
-| name ending in `-leo` | private overlay suffix |
+| --- | --- |
+| `KEEP-PRIVATE`, `keep-private: true`, or `visibility: private` in `SKILL.md` | Must not promote to another source or org marketplace |
+| `.keep-private` file in the skill folder | Same |
+| Configured private suffix (`private_suffixes` in `skills.toml` or `$SKILLBOX_PRIVATE_SUFFIXES`; defaults to `-private`, `-local`) | Private overlay naming boundary |
 
-- `skillbox scrub` lists would-leak skills and paths; without `--dry-run` it exits `1` when findings exist.
-- `skillbox promote … --to <shared-id>` and `promote … --to org` refuse private-boundary skills.
-- `promote --to org` only writes a local plugin manifest and **prints** a draft PR command; it never sends, pushes, or publishes.
+- `skillbox scrub` lists would-leak skills and file paths; without `--dry-run` it exits `1` when findings exist.
+- `skillbox promote <name> --to <source-id>` and `promote <name> --to org` refuse any private-boundary skill.
+- `promote --to org` only writes a local `.claude-plugin/plugin.json` and prints a draft PR command; it never pushes or opens a pull request.
 
 ## Supported versions
 
@@ -42,6 +47,6 @@ Security fixes apply to the latest `1.x` release on `main`.
 
 ## Reporting vulnerabilities
 
-If you find a mount, path-traversal, network, or private-boundary security bug, report it privately via GitHub Security Advisories: <https://github.com/firstbitelabsllc/skillbox/security/advisories/new>.
+If you find a mount, path-traversal, race-condition, network, or private-boundary security bug, report it privately via GitHub Security Advisories: <https://github.com/firstbitelabsllc/skillbox/security/advisories/new>.
 
-For non-security bugs, open a standard issue at <https://github.com/firstbitelabsllc/skillbox/issues>. Do not attach private skill contents or local paths in public reports.
+For non-security bugs, open a standard issue at <https://github.com/firstbitelabsllc/skillbox/issues>. Do not attach private skill contents or local machine paths in public reports.

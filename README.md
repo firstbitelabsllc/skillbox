@@ -1,63 +1,93 @@
-<img src="docs/cover.png" width="1280" alt="Skillbox. One skill folder. Every tool.">
+<p align="center">
+  <img src="docs/cover.png" width="1280" alt="Skillbox. One skill folder. Every agent runtime.">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.11%2B-286477?style=flat-square" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-18313a?style=flat-square" alt="Zero runtime dependencies">
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-486169?style=flat-square" alt="macOS and Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-286477?style=flat-square" alt="MIT License"></a>
+</p>
 
 # Skillbox
 
-**One skill folder. Every tool.**
+**One Git-backed skill folder, symlink-fanned into every AI coding-agent runtime.**
 
-Link your skills into Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes.
-Edit the source once. Each tool reads the same files.
+Skillbox maps priority-ordered local `SKILL.md` repositories into **Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes** through one declarative manifest (`~/.skillbox/skills.toml`). Edit a skill once in Git; every runtime immediately reads the same inode, verified with fail-closed source preflight, kernel no-replace safety, and cross-runtime SHA-256 parity checks.
 
-![A native Claude Code session demonstrating Skillbox in isolated folders](docs/skillbox-agent-demo.png)
+[Live overview](https://firstbitelabsllc.github.io/skillbox/) · [Command reference](docs/reference.md) · [Security model](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-[Watch the Claude Code demo](docs/skillbox-agent-demo.mp4) · [Command reference](docs/reference.md) · [MIT license](LICENSE)
+---
 
-## See it with your coding agent
+## Why Skillbox instead of shell symlinks?
 
-Clone Skillbox into a disposable workspace, open that workspace in Claude Code
-or Codex, and give it this prompt:
+Hand-rolled symlink scripts break quietly as soon as you use more than two coding agents, share a team skills repo, or mix native plugins with local skills. Skillbox turns skill distribution into a deterministic, fail-closed local package manager in zero-dependency Python stdlib:
 
-> Show me how Skillbox shares one skill with Claude Code and Codex. Use isolated
-> example folders, edit the source, and prove both tools see the change.
+| Failure mode | Shell script / copy-paste | Skillbox |
+| --- | --- | --- |
+| Dirty or diverged Git clone | Syncs half-edited or unpushed skills across tools | **Fail-closed preflight** blocks `sync` on dirty, detached, worktree, ahead, behind, diverged, or no-upstream clones before touching a link |
+| Concurrent edits clobbering a real directory | `rm -rf` or blind `unlink` deletes a raced file | **Cooperative `flock` + FD-anchored `renameatx_np` / `renameat2`** refuses to overwrite or delete real files and directories |
+| Retired skill silently reloaded by a dot-folder scan | Parked links inside `~/.claude/skills` get rediscovered | **Out-of-root private recovery journals** (`0700` under `$SKILLBOX_STATE_DIR/recovery`) with rebased absolute links and `origin.json` receipts |
+| Silent drift between tools | Claude reads v2 while Codex still reads v1 | **SHA-256 `SKILL.md` parity doctor** (`doctor --strict --json`) catches 19 distinct mount and source failure classes |
+| Native plugin manager collisions | Clobbers marketplace-installed plugins on sync | Explicit top-level `external = [...]` boundaries and per-source `hosts = [...]` targeting |
+| Accidental private skill leaks | Copying a folder into a shared repo ships private instructions | **`scrub` + `promote` guard** blocks `KEEP-PRIVATE`, `.keep-private`, and configurable private suffixes (`-private`, `-local`) |
 
-The useful proof is concrete: one source `SKILL.md`, links in temporary Claude
-Code and Codex skill folders, then one source edit visible through both links.
-Keep the manifest and state directory inside the example folder via
-`SKILLBOX_MANIFEST` and `SKILLBOX_STATE_DIR`; this leaves your installed skills
-and configuration untouched. Skillbox creates the links. It does not start or
-configure either coding agent.
+## Architecture
 
-## Preview the linking behavior
+```mermaid
+flowchart LR
+  subgraph Sources["Local Git Skill Sources (priority-ordered)"]
+    S1["team (priority 1)"]
+    S2["personal (priority 2)"]
+    S3["solo (single_skill)"]
+  end
 
-Python 3.11 or later, on macOS or Linux.
+  M["~/.skillbox/skills.toml<br/>roots, hosts, exclude, external, private_suffixes"]
+  P["Fail-Closed Resolver & Preflight<br/>first-wins overlay + Git health check"]
+  L["POSIX Atomic Linker<br/>flock + O_NOFOLLOW + renameatx_np / renameat2"]
+  J["Private Recovery Root<br/>$SKILLBOX_STATE_DIR/recovery (0700)<br/>origin.json + raw-mount + mount"]
 
-```sh
-git clone https://github.com/firstbitelabsllc/skillbox.git
-cd skillbox
-python3 examples/demo.py
+  subgraph Roots["6 Agent Runtime Roots"]
+    R1["Claude Code (~/.claude/skills)"]
+    R2["Codex (~/.agents/skills)"]
+    R3["Cursor (~/.cursor/skills)"]
+    R4["Antigravity (~/.gemini/config/skills)"]
+    R5["Grok (~/.grok/skills)"]
+    R6["Hermes (~/.hermes/skills)"]
+  end
+
+  S1 --> P
+  S2 --> P
+  S3 --> P
+  M --> P
+  P --> L
+  L --> R1
+  L --> R2
+  L --> R3
+  L --> R4
+  L --> R5
+  L --> R6
+  L -. "retire" .-> J
 ```
 
-This local preview creates one skill and links it into two temporary folders.
-It checks that both links read the same file, edits that file, and checks that
-both see the new instruction. The temporary folders are removed when it
-finishes. `SOURCE-NOT-GIT` is expected because its temporary source is a plain
-folder; use a Git clone for skills you want to version and share.
+## Quickstart (30 seconds)
 
-For the full command reference, read [docs/reference.md](docs/reference.md).
+Requires **Python 3.11+** on macOS or Linux. Zero third-party runtime dependencies.
 
-## Install and initialize
-
-Install with `pipx`, `uvx`, or `pip` (Python 3.11+ stdlib only, zero runtime
-dependencies):
+### 1. Install
 
 ```sh
+# Recommended: isolated CLI install with pipx
 pipx install git+https://github.com/firstbitelabsllc/skillbox.git
-# or run without installing globally:
+
+# Or run directly without installing globally
 uvx --from git+https://github.com/firstbitelabsllc/skillbox.git skillbox --help
-# or install from a local clone:
+
+# Or install from a local clone
 pip install .
 ```
 
-You can also symlink `bin/skillbox.py` directly from a local clone:
+You can also symlink the standalone entry point directly from a checkout:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -65,62 +95,121 @@ ln -s "$PWD/bin/skillbox.py" ~/.local/bin/skillbox
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Auto-detect your installed agent skill roots (`claude`, `codex`, `cursor`,
-`antigravity`, `grok`, `hermes`) and generate `~/.skillbox/skills.toml`:
+### 2. Detect your runtimes and generate a manifest
 
 ```sh
-skillbox init --dry-run                       # preview detected roots and manifest
+skillbox init --dry-run                       # preview detected hosts and manifest
 skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
 ```
 
-Or create `~/.skillbox/skills.toml` manually with the folders you use:
-
-```toml
-[roots]
-claude = "~/.claude/skills"
-codex = "~/.agents/skills"
-cursor = "~/.cursor/skills"
-antigravity = "~/.gemini/config/skills"
-grok = "~/.grok/skills"
-hermes = "~/.hermes/skills"
-
-[sources.personal]
-path = "~/src/my-skills/skills"
-priority = 1
-```
-
-Point `path` at your existing source folder. It should contain one directory
-per skill, each with a `SKILL.md`. Then link and check:
+### 3. Link and verify parity
 
 ```sh
 skillbox sync --no-pull
+skillbox status
 skillbox doctor --strict --json
 ```
 
-Read the source before mounting it. Skillbox checks links and source health;
-it does not vet what a skill tells an agent to do. Existing real folders are
-preserved, but symlinks in configured skill slots may be replaced.
-`sync --no-pull` checks declared Git source health before changing links; if a
-clone has uncommitted work or differs from its upstream, reconcile it first.
-Plain non-Git folders still work for this local setup; `doctor --strict` is the
-clean, branch-backed production check.
+Example output:
 
-## Everyday commands
+```text
+$ skillbox status
+manifest: ~/.skillbox/skills.toml
+roots:    6/6 present (claude, codex, cursor, antigravity, grok, hermes)
+sources:  2 configured (team, personal)
+skills:   18 installed
+parity:   ok
 
-```sh
-skillbox init --dry-run              # preview detected hosts and starter manifest
-skillbox status --json               # read-only summary of roots, skills, and parity
-skillbox new explain --repo personal # create a skill and link it
-skillbox list                        # show skills and their source
-skillbox doctor --strict --json      # check links and source health
-skillbox update --dry-run            # fetch and preview source changes
+$ skillbox doctor --strict
+doctor: clean (18 skills across 6 runtimes)
 ```
 
-An npm package also uses the name `skillbox`. If the command looks different,
-check `command -v skillbox` and put `~/.local/bin` first on PATH.
+## Try it in an isolated sandbox
 
-[More commands and configuration](docs/reference.md) · [Security boundaries](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+Clone the repository and run the self-contained demo. It creates a temporary Git repository and three temporary runtime roots, proves all three read the exact same inode after one edit, passes `doctor --strict`, and removes the temporary workspace on exit.
 
-For a bug report, include the command, its output, and the smallest manifest
-that reproduces the problem. [Open an issue](https://github.com/firstbitelabsllc/skillbox/issues).
-Run the existing checks with `bash tests/run_all.sh`.
+```sh
+git clone https://github.com/firstbitelabsllc/skillbox.git
+cd skillbox
+python3 examples/demo.py
+```
+
+## Supported runtimes
+
+`skillbox init` automatically detects installed runtimes and writes only the roots present on your machine (falling back to `claude`, `codex`, and `cursor` on an empty home directory).
+
+| Manifest key | Runtime | Default skill root |
+| --- | --- | --- |
+| `claude` | Claude Code | `~/.claude/skills` |
+| `codex` | Codex | `~/.agents/skills` |
+| `cursor` | Cursor | `~/.cursor/skills` |
+| `antigravity` | Antigravity | `~/.gemini/config/skills` |
+| `grok` | Grok CLI | `~/.grok/skills` |
+| `hermes` | Hermes | `~/.hermes/skills` |
+
+Use `hosts = ["cursor"]` on a `[sources.<id>]` entry to scope a source to specific runtimes, and top-level `external = ["plugin-name"]` to keep Skillbox out of links owned by a native plugin manager.
+
+## Manifest overview
+
+See [skills.toml.example](skills.toml.example) for a complete annotated configuration.
+
+```toml
+external = ["native-plugin-skill"]
+private_suffixes = ["-private", "-local"]
+
+[roots]
+claude      = "~/.claude/skills"
+codex       = "~/.agents/skills"
+cursor      = "~/.cursor/skills"
+antigravity = "~/.gemini/config/skills"
+grok        = "~/.grok/skills"
+hermes      = "~/.hermes/skills"
+
+[sources.team]
+path = "~/src/team-skills/skills"
+priority = 1
+
+[sources.personal]
+path = "~/src/my-skills/skills"
+priority = 2
+```
+
+## Command summary
+
+| Command | Mode | Purpose |
+| --- | --- | --- |
+| `skillbox init [--dry-run] [--force] [--json] [--source PATH]` | Write / Preview | Auto-detect installed runtimes and generate `~/.skillbox/skills.toml` |
+| `skillbox status [--json]` | Read-only | One-screen summary of roots, sources, installed count, and parity |
+| `skillbox list` | Read-only | List installed skills alongside the source that actually backs each link |
+| `skillbox sync [--no-pull]` | Mutating | Preflight Git sources, pull unless `--no-pull`, relink winners, prune dead links |
+| `skillbox doctor [--strict] [--json]` | Read-only | Audit mount drift, SHA-256 parity, PATH shadows, and Git source health |
+| `skillbox update [--dry-run]` | Network | Fast-forward Git sources, or fetch and diff incoming commits with `--dry-run` |
+| `skillbox new <name> [--repo ID]` | Mutating | Scaffold a new `SKILL.md` in a source repo and mount it across target hosts |
+| `skillbox add <name> [--source ID]` | Mutating | Symlink a single skill from a configured source |
+| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source |
+| `skillbox retire <name> --source ID` | Mutating | Atomically park excluded mounts in an out-of-root recovery journal |
+| `skillbox promote <name> --to ID\|org` | Mutating | Move a skill between source repos (reversible) or emit a draft org plugin PR |
+| `skillbox scrub [<name>] [--to ID] [--dry-run] [--json]` | Read-only | Block private-boundary skills from leaking on `promote` |
+| `skillbox source add\|rm ...` | Mutating | Register or remove a local source repository in the manifest |
+| `skillbox diff\|log <name>` | Read-only | Inspect a skill folder's uncommitted Git diff or commit history |
+
+Read [docs/reference.md](docs/reference.md) for full semantics, environment variables, and uninstall steps.
+
+## Security and boundaries
+
+- **Local sources only:** `[sources.*]` entries are local filesystem paths. Skillbox has no background daemon and no remote catalog installer.
+- **Read before mounting:** Skillbox verifies symlink integrity and Git source health; it does not audit what a `SKILL.md` instructs an agent to do.
+- **Non-destructive by default:** Existing real files and directories in runtime slots are refused and preserved. Only symlinks are replaceable.
+- **PATH collision note:** An unrelated npm package also uses the name `skillbox`. `skillbox doctor --strict` detects this as `PATH-SHADOW`; verify with `command -v skillbox` and place `~/.local/bin` first on `PATH`.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting instructions.
+
+## Development and tests
+
+```sh
+bash tests/run_all.sh             # full hermetic suite (shell + unit + scale + public-ready gate)
+ruff check bin skillbox examples tests
+python3 examples/demo.py
+```
+
+All tests isolate state via `SKILLBOX_MANIFEST` and `SKILLBOX_STATE_DIR` and never touch your real home directory or skill roots. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, or [open an issue](https://github.com/firstbitelabsllc/skillbox/issues) with the command, output, and minimal reproducing manifest.

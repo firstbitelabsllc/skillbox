@@ -128,10 +128,14 @@ assert "\u2014" not in text, "README.md contains an em dash"
 
 # ── 5. Optional offline wheel/console-script smoke if setuptools is present ─
 if python3 -c 'import setuptools, pip' >/dev/null 2>&1; then
+  PKG_SRC="$SB_TMP/pkg-src"
+  mkdir -p "$PKG_SRC"
+  cp -R "$REPO_ROOT/pyproject.toml" "$REPO_ROOT/README.md" "$REPO_ROOT/LICENSE" \
+        "$REPO_ROOT/bin" "$REPO_ROOT/skillbox" "$PKG_SRC/"
   VENV="$SB_TMP/pkg-venv"
   python3 -m venv --system-site-packages "$VENV"
   sb_ok "pip install --no-build-isolation --no-deps . succeeds" \
-    "$VENV/bin/python" -m pip install -q --no-build-isolation --no-deps "$REPO_ROOT"
+    "$VENV/bin/python" -m pip install -q --no-build-isolation --no-deps "$PKG_SRC"
   installed_ver="$("$VENV/bin/skillbox" --version)"
   sb_eq "installed console script --version matches" "$installed_ver" "$bin_ver"
   installed_init="$(HOME="$HOME_ALL" SKILLBOX_MANIFEST="$SB_TMP/venv-skills.toml" "$VENV/bin/skillbox" init --dry-run --json)"

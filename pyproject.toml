@@ -15,7 +15,19 @@ authors = [
 maintainers = [
     { name = "First Bite Labs" },
 ]
-keywords = ["skills", "claude-code", "codex", "cursor", "antigravity", "ai-agents", "cli", "symlinks"]
+keywords = [
+    "skills",
+    "agent-skills",
+    "claude-code",
+    "codex",
+    "cursor",
+    "antigravity",
+    "grok",
+    "hermes",
+    "ai-agents",
+    "cli",
+    "symlinks",
+]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
@@ -49,3 +61,11 @@ packages = ["skillbox", "skillbox._bin"]
 [tool.setuptools.package-dir]
 skillbox = "skillbox"
 "skillbox._bin" = "bin"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
