@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""skillbox — a toolbox for your AI coding-agent skills.
+"""skillbox: a local toolbox for your AI coding-agent skills.
 
-One SKILL.md folder, symlink-fanned into every runtime so it works everywhere.
+One SKILL.md folder, symlink-fanned into every runtime so every tool reads the same files.
 
 Commands:
   skillbox init [--dry-run] [--force] [--json] [--source PATH]
                                      detect installed agent roots and write ~/.skillbox/skills.toml
+  skillbox status [--json]           read-only summary of roots, sources, skill count, and parity health
   skillbox list                      installed skills with their resolved source
   skillbox new <name> [--repo ID]    scaffold a new skill (default: your own repo) and link it everywhere
   skillbox add <name> [--source ID]  symlink an existing source skill into every runtime root
@@ -14,22 +15,34 @@ Commands:
   skillbox promote <name> --to ID    move the skill to another source repo (reversible) and relink
   skillbox promote <name> --to org   emit a plugin manifest + print the DRAFT marketplace PR (never sends)
   skillbox source add <id> <path>    add a local source repo (e.g. a teammate's clone); `source rm <id>` reverses
+  skillbox source rm <id>            remove a source block from the manifest (leaves mounts untouched)
   skillbox diff <name>               the skill's uncommitted git diff (if its source repo has a .git)
   skillbox log <name>                the skill's commit history (recent versions of the folder)
   skillbox doctor [--json] [--strict] drift/parity + source health; strict refuses informational conflicts
-  skillbox status [--json]           read-only summary of roots, sources, skill count, and parity health
-  skillbox scrub [<name>] [--to ID] [--dry-run]  audit private boundaries (KEEP-PRIVATE / *-leo); block promote leaks
+  skillbox scrub [<name>] [--to ID] [--dry-run] [--json]
+                                     audit private boundaries (KEEP-PRIVATE / .keep-private / private suffixes)
   skillbox sync [--no-pull]          pull Git sources unless --no-pull; relink winners + prune
   skillbox update [--dry-run]        pull Git sources, or fetch-only preview with --dry-run
+  skillbox --version                 print version without reading the manifest
   skillbox --help | <command> --help show this help without reading the manifest or touching the fleet
 
 Manifest: ~/.skillbox/skills.toml  (override with $SKILLBOX_MANIFEST for tests).
 
-Tier is never a stored flag — it is which source repo holds the folder. `new`
-lands in your own repo by default; `promote` (later) is the one deliberate
-sharing verb. Codex reads ~/.agents/skills; ~/.codex/skills is Cursor-compat only.
+Tier is never a stored flag: it is which source repo holds the folder. `new`
+lands in your own repo by default; `promote` is the one deliberate sharing
+verb. Codex reads ~/.agents/skills; ~/.codex/skills is Cursor-compat only.
 """
-import os, sys, json, re, hashlib, subprocess, ctypes, errno, stat, fcntl, secrets
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 try:
@@ -59,18 +72,20 @@ DEFAULT_NEW_SOURCE = os.environ.get("SKILLBOX_DEFAULT_SOURCE", "personal")
 
 # Optional org plugin marketplace for `promote --to org` (the Claude Code plugin
 # marketplace convention). Set $SKILLBOX_ORG_REPO to your "owner/repo"; unset
-# disables the org off-ramp. DRAFT PR only — never auto-sent.
+# disables the org off-ramp. DRAFT PR only, never auto-sent.
 ORG_REPO = os.environ.get("SKILLBOX_ORG_REPO", "")
 
 # A skill name becomes BOTH a directory under a source repo and a symlink leaf in
-# each runtime root, so it must be one safe path segment — never something that
+# each runtime root, so it must be one safe path segment: never something that
 # escapes via "/", "..", or an absolute path (Path("/src") / "/etc/x" == "/etc/x").
 # Shape mirrors the marketplace's kebab-case plugin names; the guard is the security wall.
 _VALID_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_VALID_SUFFIX = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # Private-boundary markers: skills carrying these must never promote to shared/org targets.
 _KEEP_PRIVATE_RE = re.compile(
     r"KEEP[- ]PRIVATE|keep-private\s*:\s*true|visibility\s*:\s*private", re.I)
+_DEFAULT_PRIVATE_SUFFIXES = ("-private", "-local")
 
 _BLOCKING_DOCTOR_KINDS = {
     "BROKEN", "MISSING", "DRIFTED", "MISSING-ROOT", "PARITY", "OCCUPIED",
@@ -87,14 +102,14 @@ _STRICT_BLOCKING_DOCTOR_KINDS = _BLOCKING_DOCTOR_KINDS | {
 def require_name(name):
     if not name or len(name) > 64 or ".." in name or not _VALID_NAME.match(name):
         shown = (name[:40] + "…") if name and len(name) > 40 else name
-        sys.exit(f"invalid skill name: {shown!r} — letters/digits/._- only (≤64 chars), "
+        sys.exit(f"invalid skill name: {shown!r}: letters/digits/._- only (<=64 chars), "
                  "no path separators, no '..'")
     return name
 
 
 def _load_manifest():
     if tomllib is None:
-        sys.exit("skillbox needs TOML support — use Python 3.11+ (stdlib tomllib) "
+        sys.exit("skillbox needs TOML support: use Python 3.11+ (stdlib tomllib) "
                  "or `pip install tomli` on older Python.")
     return tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
 
@@ -109,7 +124,7 @@ def load():
         roots = {k: Path(os.path.expanduser(v)) for k, v in m["roots"].items()}
         sources = []
         for sid, s in m.get("sources", {}).items():
-            # skillbox sources are LOCAL paths only — your repos + any repo already
+            # skillbox sources are LOCAL paths only: your repos + any repo already
             # on disk (incl. a teammate's clone).
             if "path" not in s:
                 continue
@@ -134,19 +149,21 @@ def load():
                 "hosts": frozenset(hosts),
             })
         sources.sort(key=lambda s: s["priority"])
-        global _EXTERNAL  # one validated snapshot per run; never re-read mid-command
+        global _EXTERNAL, _PRIVATE_SUFFIXES  # validated snapshot per run; never re-read mid-command
         _EXTERNAL = _parse_external(m.get("external", []))
+        _PRIVATE_SUFFIXES = _resolve_private_suffixes(m.get("private_suffixes"))
     except ((tomllib.TOMLDecodeError if tomllib else ValueError), json.JSONDecodeError) as e:
         sys.exit(f"malformed manifest {MANIFEST}: {e}")
     except KeyError:
-        sys.exit(f"manifest {MANIFEST} has no [roots] table — see skills.toml.example")
+        sys.exit(f"manifest {MANIFEST} has no [roots] table; see skills.toml.example")
     except (AttributeError, TypeError):
         sys.exit(f"malformed manifest {MANIFEST}: [roots] and each [sources.*] must be "
-                 "tables with string paths + numeric priorities — see skills.toml.example")
+                 "tables with string paths + numeric priorities; see skills.toml.example")
     return roots, sources
 
 
 _EXTERNAL = frozenset()
+_PRIVATE_SUFFIXES = _DEFAULT_PRIVATE_SUFFIXES
 
 
 def _parse_external(names):
@@ -155,9 +172,34 @@ def _parse_external(names):
     return frozenset(require_name(n) for n in names)
 
 
+def _validate_private_suffix(suffix):
+    if not isinstance(suffix, str) or not suffix or len(suffix) > 32 or ".." in suffix or not _VALID_SUFFIX.match(suffix):
+        raise TypeError(f"invalid private suffix: {suffix!r}")
+    return suffix
+
+
+def _resolve_private_suffixes(manifest_value):
+    env_raw = os.environ.get("SKILLBOX_PRIVATE_SUFFIXES")
+    if env_raw is not None and env_raw.strip():
+        parts = [item.strip() for item in env_raw.split(",") if item.strip()]
+        if not parts:
+            raise TypeError("SKILLBOX_PRIVATE_SUFFIXES must list at least one suffix")
+        return tuple(dict.fromkeys(_validate_private_suffix(p) for p in parts))
+    if manifest_value is None:
+        return _DEFAULT_PRIVATE_SUFFIXES
+    if not isinstance(manifest_value, list):
+        raise TypeError("private_suffixes must be an array of suffix strings")
+    return tuple(dict.fromkeys(_validate_private_suffix(p) for p in manifest_value))
+
+
 def external_names():
     """Root links another installer owns (top-level `external = [...]`)."""
     return _EXTERNAL
+
+
+def private_suffixes():
+    """Skill name suffixes treated as private boundaries on promote/scrub."""
+    return _PRIVATE_SUFFIXES
 
 
 def source_skills(src):
@@ -519,12 +561,11 @@ def link_one(roots, name, path, quiet=False):
     for rname, root in roots.items():
         if not root.is_dir():
             if not quiet:
-                print(f"skip {rname}/{name}: runtime root missing ({root}) — mkdir it or remove it from [roots]")
+                print(f"skip {rname}/{name}: runtime root missing ({root}); mkdir it or remove it from [roots]")
             continue
         dst = root / name
         if dst.is_symlink():
-            # normalize trailing slash on both sides (old captain sync.sh wrote
-            # targets with a trailing slash; a raw compare would relink needlessly)
+            # Normalize trailing slashes so equivalent symlink targets do not trigger needless relinks.
             cur = os.readlink(dst)
             if cur.rstrip("/") == target.rstrip("/"):
                 continue
@@ -541,7 +582,7 @@ def link_one(roots, name, path, quiet=False):
                 continue
             relinked += 1
             if not quiet:
-                # show the replaced target — surfaces an adopted foreign/drifted link
+                # Show the replaced target to surface an adopted foreign or drifted link.
                 print(f"relinked {rname}/{name}: replaced {cur} -> {path}")
         elif dst.exists():
             if not quiet:
@@ -595,7 +636,7 @@ def prune_dangling(roots, sources, quiet=False):
                     continue
                 # Only prune a genuinely-dead leaf (source dir present, skill folder
                 # gone). If the source's configured path is absent the whole source
-                # just blinked out (unmounted / mid-move) — pruning then would silently
+                # just blinked out (unmounted / mid-move): pruning then would silently
                 # unlink every skill of that source and report a false-clean fleet.
                 # For a single-skill source the configured path IS the skill.
                 if not src["path"].exists():
@@ -829,22 +870,22 @@ def migrate_legacy_recovery_journals(roots):
 
 SKILL_TEMPLATE = """---
 name: {name}
-description: TODO — one-line description of what this skill does and when to use it
+description: TODO: one-line description of what this skill does and when to use it
 ---
 
 # {name}
 
 ## Purpose
 
-TODO — describe what this skill does in 1-3 sentences.
+TODO: describe what this skill does in 1-3 sentences.
 
 ## When to use
 
-TODO — explicit trigger phrases and contexts.
+TODO: explicit trigger phrases and contexts.
 
 ## How it works
 
-TODO — section-by-section explanation.
+TODO: section-by-section explanation.
 """
 
 
@@ -864,7 +905,7 @@ def cmd_new(roots, sources, name, repo=None):
         sys.exit(f"skill '{name}' already exists in source '{existing_src['id']}'. "
                  f"Use a different name (or '{name}-mine' to privately override a shared skill).")
     skill_dir = src["path"] / name
-    if skill_dir.exists():  # clean refusal — never let mkdir raise a traceback
+    if skill_dir.exists():  # clean refusal: never let mkdir raise a traceback
         sys.exit(f"path already exists: {skill_dir}")
     targets = checked_source_roots(roots, src, name)
     skill_dir.mkdir(parents=True, exist_ok=False)
@@ -876,7 +917,7 @@ def cmd_new(roots, sources, name, repo=None):
 
 def _git_author(path):
     """Best-effort (name, email) from the source repo's git config, for the
-    plugin author field — derived, never fabricated; '' when unset."""
+    plugin author field: derived, never fabricated; '' when unset."""
     root = git_root(path)
     def cfg(key):
         if not root:
@@ -887,11 +928,14 @@ def _git_author(path):
     return cfg("user.name"), cfg("user.email")
 
 
-def skill_private_boundary(path, name):
+def skill_private_boundary(path, name, suffixes=None):
     """Return human-readable reasons if this skill must stay private (empty = promotable)."""
     reasons = []
-    if name.endswith("-leo"):
-        reasons.append("leo-overlay suffix")
+    active_suffixes = private_suffixes() if suffixes is None else suffixes
+    for suffix in active_suffixes:
+        if name.endswith(suffix):
+            reasons.append(f"private suffix ({suffix})")
+            break
     if (path / ".keep-private").exists():
         reasons.append(".keep-private file")
     try:
@@ -950,7 +994,10 @@ def scrub_would_leak(name, path, to_id, from_id):
 
 
 def cmd_scrub(sources, name=None, to_id=None, dry_run=False, as_json=False):
-    """Audit KEEP-PRIVATE / *-leo overlays. Dry-run lists would-leak paths; else exit 1."""
+    """Audit private-boundary skills (KEEP-PRIVATE, .keep-private, configured suffixes).
+
+    Dry-run lists would-leak paths and exits 0; otherwise exits 1 on findings.
+    """
     findings = scrub_findings(sources, name, to_id)
     if as_json:
         print(json.dumps([{
@@ -967,7 +1014,7 @@ def cmd_scrub(sources, name=None, to_id=None, dry_run=False, as_json=False):
             for p in f["paths"]:
                 print(f"  {p}")
         if findings:
-            print(f"scrub: {len(findings)} private-boundary skill(s) — promote blocked")
+            print(f"scrub: {len(findings)} private-boundary skill(s); promote blocked")
     if dry_run or not findings:
         return 0
     return 1
@@ -984,15 +1031,15 @@ def cmd_promote_org(sources, name):
     """Org-tier publish OFF-RAMP (not a folder move): emit a Claude-Code plugin
     manifest into the skill's own folder and print the marketplace registration
     entry + DRAFT-PR command for your org marketplace ($SKILLBOX_ORG_REPO).
-    skillbox NEVER opens the PR — you review and run it yourself."""
+    skillbox NEVER opens the PR; you review and run it yourself."""
     if not ORG_REPO:
-        sys.exit("no org marketplace configured — set $SKILLBOX_ORG_REPO to your "
+        sys.exit("no org marketplace configured: set $SKILLBOX_ORG_REPO to your "
                  "plugin marketplace repo (e.g. your-org/skill-marketplace)")
     src, path = resolve(name, sources)
     if not src:
         sys.exit(f"not found: {name}")
     _scrub_guard_promote(name, path, src["id"], "org")
-    desc = skill_description(path) or f"TODO — one-line description of {name}"
+    desc = skill_description(path) or f"TODO: one-line description of {name}"
     cp = path / ".claude-plugin"
     cp.mkdir(exist_ok=True)
     manifest = cp / "plugin.json"
@@ -1008,23 +1055,23 @@ def cmd_promote_org(sources, name):
     if aname or aemail:
         pj["author"] = {"name": aname or "TODO", "email": aemail or "you@example.com"}
     manifest.write_text(json.dumps(pj, indent=2) + "\n")
-    print(f"wrote {manifest}  (Claude-Code plugin manifest — folder NOT moved)")
+    print(f"wrote {manifest}  (Claude-Code plugin manifest; folder NOT moved)")
     entry = {"name": name, "description": desc, "version": pj["version"],
              "source": f"./plugins/{name}", "category": "productivity"}
     if "author" in pj:
         entry["author"] = pj["author"]
-    print(f"\nmarketplace.json entry — add to plugins[] in {ORG_REPO}:")
+    print(f"\nmarketplace.json entry (add to plugins[] in {ORG_REPO}):")
     print(json.dumps(entry, indent=2))
-    print(f"\nDRAFT PR into {ORG_REPO} (review, then run yourself — skillbox never sends):")
+    print(f"\nDRAFT PR into {ORG_REPO} (review, then run yourself; skillbox never sends):")
     print(f"  cp -R {path} <marketplace-checkout>/plugins/{name}    # then add the entry above")
     print(f"  gh pr create --draft --repo {ORG_REPO} --title \"add plugin: {name}\"")
-    print("gated: opening the PR needs an explicit per-PR go — no reviewers, no @-mentions.")
+    print("gated: opening the PR needs an explicit per-PR go; no reviewers, no @-mentions.")
 
 
 def cmd_promote(roots, sources, name, to_id):
     """The one deliberate sharing verb: move a skill's folder to another source
     repo (e.g. personal -> team) and relink. Reversible (promote back). Does not
-    auto-commit the source repos — sharing stays a deliberate, reviewable step.
+    auto-commit the source repos; sharing stays a deliberate, reviewable step.
     `--to org` is the org-tier publish off-ramp (see cmd_promote_org)."""
     name = require_name(name)
     if to_id == "org":
@@ -1034,14 +1081,14 @@ def cmd_promote(roots, sources, name, to_id):
     if name in collision_map(sources):
         owners = collision_map(sources)[name]
         sys.exit(f"'{name}' is shadowed across sources {owners}; resolve the collision "
-                 f"first (e.g. rename one '{name}-mine') — promoting a colliding name "
+                 f"first (e.g. rename one '{name}-mine'). Promoting a colliding name "
                  "would orphan a copy and misdirect the reverse.")
     src, path = resolve(name, sources)
     if not src:
         sys.exit(f"not found: {name}")
     if src.get("single_skill"):
         sys.exit(f"'{name}' lives in single-skill source '{src['id']}' whose path IS the "
-                 "repo root — promote moves a skill folder, not a whole repo. Copy it manually.")
+                 "repo root; promote moves a skill folder, not a whole repo. Copy it manually.")
     tgt = next((s for s in sources if s["id"] == to_id), None)
     if not tgt:
         sys.exit(f"unknown --to {to_id}; known: {', '.join(s['id'] for s in sources)}")
@@ -1460,9 +1507,9 @@ def cmd_sync(roots, sources, no_pull=False):
                  + "; ".join(recovery_problems))
     linked = relinked = 0
     for name, (src, path) in plan.items():
-        l, r = link_one(targets[name], name, path, quiet=True)
-        linked += l
-        relinked += r
+        added, updated = link_one(targets[name], name, path, quiet=True)
+        linked += added
+        relinked += updated
     cleaned = prune_dangling(roots, sources, quiet=True)
     print(f"sync: {len(plan)} skills resolved · linked={linked} relinked={relinked} "
           f"pruned={cleaned} recovery-migrated={len(recovered)}")
@@ -1470,7 +1517,7 @@ def cmd_sync(roots, sources, no_pull=False):
 
 def owner_of(target, sources, plan, name):
     """Attribute an installed symlink to the source that actually holds its
-    target (readlink), not merely the plan winner — a link can point at a
+    target (readlink), not merely the plan winner: a link can point at a
     shadowed copy after `add --source <shadow>` or drift."""
     if target:
         for src in sources:
@@ -1487,7 +1534,7 @@ def owner_of(target, sources, plan, name):
 def cmd_list(roots, sources):
     plan, _ = resolve_plan(sources)
     if not roots:
-        sys.exit(f"manifest {MANIFEST} has no runtime roots under [roots] — see skills.toml.example")
+        sys.exit(f"manifest {MANIFEST} has no runtime roots under [roots]; see skills.toml.example")
     installed = {}
     for root in roots.values():
         if root.is_dir():
@@ -1644,7 +1691,7 @@ def source_git_problems(sources):
 
 
 def doctor_problems(roots, sources):
-    """Return (problems, installed, collisions, parity). Pure — no printing."""
+    """Return (problems, installed, collisions, parity). Pure, no printing."""
     plan, collisions = resolve_plan(sources)
     problems = []
     for rname, root in roots.items():
@@ -1665,7 +1712,7 @@ def doctor_problems(roots, sources):
     installed = set()
     for root in roots.values():
         if root.is_dir():
-            installed |= {l.name for l in root.iterdir() if is_installed_skill_link(l)}
+            installed |= {entry.name for entry in root.iterdir() if is_installed_skill_link(entry)}
     # Iterate installed ∪ plan winners: a winner blocked by a real file/dir in
     # EVERY root is symlinked nowhere (absent from `installed`) and would slip by
     # unreported. MISSING stays guarded on is_installed so an available-but-
@@ -1675,8 +1722,8 @@ def doctor_problems(roots, sources):
         winner = plan.get(name)
         is_installed = name in installed
         if is_installed and not winner and name not in external:
-            # installed (symlinked somewhere) but no source repo owns it — informational,
-            # not a blocked mount. A real local dir here is the skill's home, not an obstacle.
+            # Installed (symlinked somewhere) but no source repo owns it (informational,
+            # not a blocked mount). A real local dir here is the skill's home, not an obstacle.
             problems.append(("UNMANAGED", name, "installed but no source repo owns it"))
         for rname, root in roots.items():
             if not root.is_dir():
@@ -1722,7 +1769,7 @@ def cmd_doctor(roots, sources, as_json=False, strict=False):
     for peer in other_skillbox_on_path():
         problems.append((
             "PATH-SHADOW", "skillbox",
-            f"another skillbox on PATH: {peer} — put this tool's dir first "
+            f"another skillbox on PATH: {peer}; put this tool's dir first "
             f"(npm/Homebrew name collision)",
         ))
     blocking_kinds = _STRICT_BLOCKING_DOCTOR_KINDS if strict else _BLOCKING_DOCTOR_KINDS
@@ -1837,21 +1884,21 @@ def _resolve_source_path(path):
 def cmd_source_add(name, path, priority=None):
     """Add a local source repo to the manifest (e.g. a teammate's clone). Born
     LOWEST precedence so it can never shadow your own skills; its skills are NOT
-    auto-mounted — they show as available to install. Reversible via source rm."""
+    auto-mounted, showing as available to install. Reversible via source rm."""
     require_name(name)
     _, sources = load()
     if any(s["id"] == name for s in sources):
-        sys.exit(f"source '{name}' already exists — pick another id (or `skillbox source rm {name}` first)")
+        sys.exit(f"source '{name}' already exists; pick another id (or `skillbox source rm {name}` first)")
     resolved = _resolve_source_path(path)
     if resolved is None:
-        sys.exit(f"no skills found at {path} — point at a dir of SKILL.md folders "
+        sys.exit(f"no skills found at {path}; point at a dir of SKILL.md folders "
                  "(or a repo root containing skills/)")
     if priority is None:  # lowest precedence: a teammate source never shadows your own
         priority = max([s["priority"] for s in sources], default=0) + 10
     with open(MANIFEST, "a", encoding="utf-8") as f:
         f.write(f'\n[sources.{name}]\npath = {_toml_string(resolved)}\npriority = {priority}\n')
     n = len(source_skills({"path": resolved, "single_skill": None}))
-    print(f"added source '{name}' (priority {priority}, {n} skills) → {resolved}")
+    print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
     print(f"its skills are available to install, not auto-mounted. reverse: skillbox source rm {name}")
 
 
@@ -1861,14 +1908,13 @@ def cmd_source_rm(name):
     `doctor`/`rm` to reconcile."""
     require_name(name)
     lines = MANIFEST.read_text(encoding="utf-8").splitlines(keepends=True)
-    start = next((i for i, l in enumerate(lines) if l.strip() == f"[sources.{name}]"), None)
+    start = next((i for i, line in enumerate(lines) if line.strip() == f"[sources.{name}]"), None)
     if start is None:
         sys.exit(f"no source '{name}' in {MANIFEST}")
     end = start + 1
     while end < len(lines) and not lines[end].lstrip().startswith("["):
         end += 1
-    # Don't swallow blank/comment lines that head the NEXT table — they belong to it,
-    # not to the block being removed (else `source rm` silently eats a user's comments).
+    # Preserve blank/comment lines that head the NEXT table so source rm never eats user comments.
     while end - 1 > start and (lines[end - 1].strip() == "" or lines[end - 1].lstrip().startswith("#")):
         end -= 1
     if start > 0 and lines[start - 1].strip() == "":  # drop the separating blank line we added

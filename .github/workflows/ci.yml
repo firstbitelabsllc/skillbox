@@ -25,6 +25,8 @@ jobs:
             python-version: "3.11"
           - os: ubuntu-latest
             python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
           - os: macos-latest
             python-version: "3.12"
     steps:
@@ -36,17 +38,26 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Syntax check
+        run: python3 -m py_compile bin/skillbox.py skillbox/__init__.py skillbox/__main__.py skillbox/cli.py examples/demo.py tests/test_unit.py
+
       - name: Hermetic suite
         run: bash tests/run_all.sh
 
+      - name: Sandbox demo smoke
+        run: python3 examples/demo.py
+
       - name: Packaging and CLI smoke
         run: |
-          python3 -m venv .ci-venv
-          .ci-venv/bin/python -m pip install --no-deps .
-          .ci-venv/bin/skillbox --version
-          .ci-venv/bin/skillbox --help >/dev/null
-          .ci-venv/bin/python -m skillbox --version
-          TMP_HOME="$(mktemp -d)"
-          trap 'rm -rf "$TMP_HOME" .ci-venv' EXIT
+          TMP_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ROOT"' EXIT
+          mkdir -p "$TMP_ROOT/src"
+          cp -R pyproject.toml README.md LICENSE bin skillbox "$TMP_ROOT/src/"
+          python3 -m venv "$TMP_ROOT/venv"
+          "$TMP_ROOT/venv/bin/python" -m pip install --no-deps "$TMP_ROOT/src"
+          "$TMP_ROOT/venv/bin/skillbox" --version
+          "$TMP_ROOT/venv/bin/skillbox" --help >/dev/null
+          "$TMP_ROOT/venv/bin/python" -m skillbox --version
+          TMP_HOME="$TMP_ROOT/home"
           mkdir -p "$TMP_HOME/.claude" "$TMP_HOME/.agents" "$TMP_HOME/.cursor" "$TMP_HOME/.gemini/config" "$TMP_HOME/.grok" "$TMP_HOME/.hermes"
-          HOME="$TMP_HOME" SKILLBOX_MANIFEST="$TMP_HOME/.skillbox/skills.toml" .ci-venv/bin/skillbox init --dry-run --json >/dev/null
+          HOME="$TMP_HOME" SKILLBOX_MANIFEST="$TMP_HOME/.skillbox/skills.toml" "$TMP_ROOT/venv/bin/skillbox" init --dry-run --json >/dev/null

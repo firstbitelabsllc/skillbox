@@ -1,150 +1,147 @@
-# Skillbox reference
+# Skillbox Reference
 
-[Back to the README](../README.md)
+[Back to README](../README.md)
 
-## Uninstall
+## Commands
 
-These steps unmount named runtime slots, then remove the CLI and optional config. They never delete your source skill folders.
-
-```bash
-# 1) Unmount skills from runtime roots (source folders stay on disk)
-skillbox list                    # see what’s mounted
-skillbox rm <name>               # repeat per skill; or leave mounts if you still want them
-
-# 2) Remove the CLI install or symlink and optional config
-pipx uninstall skillbox 2>/dev/null || pip uninstall -y skillbox 2>/dev/null || true
-readlink ~/.local/bin/skillbox   # inspect before removing; it should name this clone
-test -L ~/.local/bin/skillbox && rm ~/.local/bin/skillbox
-rm -f ~/.skillbox/skills.toml    # optional; delete only if you want config gone
-rmdir ~/.skillbox 2>/dev/null || true
-
-# 3) Optionally remove the clone itself (your skill repos are separate)
-# rm -rf /path/to/skillbox
-```
-
-`skillbox rm <name>` unlinks any symlink occupying `<configured-root>/<name>`, regardless of which tool created it. It ignores a real file or directory at that slot and never deletes the `SKILL.md` source directory.
-
-## Verbs
-
-```
+```text
 skillbox init [--dry-run] [--force] [--json] [--source PATH]
                                     detect installed agent roots and write ~/.skillbox/skills.toml
-skillbox list                       installed skills + the source repo each resolves from
-skillbox new <name> [--repo ID]     scaffold a new skill and link it into every runtime
-skillbox add <name> [--source ID]   link an existing source skill into every runtime
-skillbox rm <name>                  unlink any symlink in the named runtime slots; leave the source untouched
-skillbox retire <name> --source ID  safely park globally or host-excluded mounts; refuses foreign/replacement links
+skillbox status [--json]            read-only summary of roots, sources, skill count, and parity health
+skillbox list                       installed skills and the source repo each link resolves from
+skillbox new <name> [--repo ID]     scaffold a new skill and link it into target runtimes
+skillbox add <name> [--source ID]   link an existing source skill into target runtimes
+skillbox rm <name>                  unlink symlinks in named runtime slots; leave the source untouched
+skillbox retire <name> --source ID  atomically park globally or host-excluded mounts outside runtime roots
 skillbox promote <name> --to ID     move a skill to another source repo and relink (reversible)
-skillbox promote <name> --to org    publish to your org's plugin marketplace (prints a DRAFT PR; never sends)
-skillbox scrub [--dry-run] [--json]   list KEEP-PRIVATE / *-leo skills that would leak on promote
-skillbox scrub <name> --to ID         check one promote target; non-dry-run exits 1 if blocked
-skillbox source add <id> <path>     register a local source repo (e.g. a teammate's clone)
-skillbox diff <name> | log <name>   the skill folder's uncommitted diff / commit history
-skillbox doctor [--json] [--strict] check mounts and Git source health; strict also refuses unmanaged/shadowed/non-Git sources
-skillbox sync [--no-pull]           pull Git sources by default, then relink/prune only if every update succeeds
-skillbox update [--dry-run]         pull Git sources; --dry-run fetches and lists the commits and files a pull would bring; failures, including a diverged source, exit nonzero
+skillbox promote <name> --to org    emit a plugin manifest and print a DRAFT PR command (never sends)
+skillbox scrub [<name>] [--to ID] [--dry-run] [--json]
+                                    audit private-boundary skills that would leak on promote
+skillbox source add <id> <path> [--priority N]
+                                    register a local source repo (lowest precedence by default)
+skillbox source rm <id>             remove a source block from the manifest (preserves mounts and comments)
+skillbox diff <name>                show uncommitted Git diff for the skill folder
+skillbox log <name>                 show recent Git commit history for the skill folder
+skillbox doctor [--json] [--strict] check mount parity and Git source health; strict refuses warnings too
+skillbox sync [--no-pull]           pull Git sources unless --no-pull, preflight health, relink, and prune
+skillbox update [--dry-run]         pull Git sources; --dry-run fetches and previews incoming commits and files
+skillbox --version                  print CLI version without reading a manifest
+skillbox --help | <cmd> --help      print usage without reading a manifest or acquiring a lock
 ```
 
-Skillbox does not keep a provenance registry for runtime-root symlinks. `add` and `sync` may replace any symlink occupying a configured `<root>/<name>` slot when its target differs, and `rm` may unlink any symlink in the named slot. A real file or directory is refused and left untouched. `sync` prunes a dangling link only when its target is inside a configured source and that source's configured path still exists; unrelated dangling links in a runtime root are preserved.
+All option validation happens before reading the manifest or acquiring the mutation lock, so typos and unknown flags fail closed with zero side effects.
 
-`update` and the default `sync` explicitly contact each configured Git source’s remote (`git pull --ff-only`). `update --dry-run` still runs `git fetch`, which can update remote-tracking refs, but does not change the source working tree. Use `sync --no-pull` for a local-only relink/prune pass. Before any sync relinks or prunes, it refuses declared Git sources that are missing, dirty, detached, linked worktrees, ahead, behind, diverged or lack an upstream. Plain non-Git source folders remain usable for the documented local demo; `doctor --strict` still refuses them for a production mount. Skillbox has no background fetcher and no remote-catalog install path.
+## Source precedence and sharing model
 
-`doctor` always refuses unsafe mount drift and reports source provenance as
-diagnostics. `doctor --strict` also refuses source states that cannot be
-fast-forwarded without judgment (missing, dirty, detached, linked-worktree,
-ahead, behind, or diverged clones), unmanaged runtime skills, same-name source
-shadows, non-Git sources, sources without an upstream, and another `skillbox`
-executable shadowing this one on `PATH`. Source checks are read-only and compare
-the current local upstream ref; run `update --dry-run` first when you need a
-fresh network observation.
+A skill's sharing tier is simply **which source repository holds the folder**, shown in every `list` row (for example `deploy  team`).
 
-`promote --to org` emits a Claude Code plugin manifest into the skill folder and **prints** a draft marketplace registration plus a `gh pr create --draft` command for `$SKILLBOX_ORG_REPO`. It never opens, pushes, or publishes that PR — you review and run it yourself.
+- **First-wins overlay:** Sources are ordered by ascending `priority` (lower number wins name collisions). A lower-priority source still contributes every skill name not defined by a higher-priority source.
+- **Explicit creation and promotion:** `new` writes into `$SKILLBOX_DEFAULT_SOURCE` (default `personal`). `promote <name> --to <id>` is the single deliberate sharing command; it moves the folder between repos, relinks every target runtime, and prints the exact reverse command. It never auto-commits either Git repository.
+- **Single-skill sources:** Set `single_skill = "<name>"` on a source whose repository root directly contains `SKILL.md`.
 
-## Where a skill lives = how it's shared
+## Host scoping and native plugin coexistence
 
-A skill’s reach is simply **which source repo holds the folder**, shown as the tag in each `list`/`doctor` row (e.g. `deploy  team`). `new` creates a skill in your own repo by default; `promote` is the one explicit command that moves a skill to a shared source and relinks it — reversible. `scrub` audits private-boundary skills (`KEEP-PRIVATE`, `*-leo`, `.keep-private`) and blocks `promote` when a move would leak them.
+- **Per-source host targeting:** Set `hosts = ["cursor"]` in `[sources.<id>]` to mount that source only in the listed `[roots]` keys. Host names must be distinct existing `[roots]` entries; an empty list is rejected. Omitting `hosts` targets every configured root.
+- **Native plugin boundaries:** Set top-level `external = ["plugin-skill"]` above `[roots]` for links owned by another installer (such as a native plugin manager). `sync` skips those names even if a local source also ships them, `prune` never deletes them, `retire` refuses them, and `doctor` ignores them.
+- **Symlink replacement contract:** Skillbox keeps no separate symlink provenance database. `add` and `sync` replace any symlink in a configured `<root>/<name>` slot whose target differs from the resolved winner, and `rm` unlinks any symlink in that slot. A real file or directory is always refused and left untouched.
+- **Safe dangling-link pruning:** `sync` prunes a dangling symlink only when its target falls inside a configured source for that host and that source's root directory currently exists. Unrelated dangling symlinks or links into a transiently unmounted source are preserved.
 
-Sources resolve in priority order; the first to define a name wins (a suffix like `-mine` lets you keep your own version of a shared skill). Run `skillbox doctor` any time to confirm every runtime is mounted consistently.
+## Fail-closed Git preflight and doctor diagnostics
 
-To retire a compatibility alias without deleting its source folder, add an
-`exclude = ["old-alias"]` list to that source in `skills.toml`, run
-`skillbox retire old-alias --source <id>`, then run `skillbox sync --no-pull`.
-Excluded leaves are absent from `list`, `add`, and future sync plans, so sync
-will not recreate them. Retirement only parks slots that still point at that
-specific source leaf; it refuses names declared `external`, real files, a
-different tool's symlink, or an active copy that can populate a retiring root,
-including a root whose slot is absent. Aliased runtime roots are parked once.
-Rather than deleting a mutable runtime link, `retire` parks each accepted link
-in one private recovery root under `$SKILLBOX_STATE_DIR` (normally
-`~/.skillbox/recovery`). Skillbox refuses to use it unless it sits outside every
-configured runtime root, including broader nested roots. The old route is no
-longer active, while its exact link remains recoverable without a recursive
-compatibility loader rediscovering it as a skill; if anything changes mid-
-operation, Skillbox stops and prints the retained recovery path.
-When a retired runtime link used a relative target, the journal's `mount` is
-rebased to that verified absolute destination and the original spelling is
-preserved alongside it as `raw-mount`; moving the journal therefore cannot
-silently change what recovery means. Each new retirement journal also records
-the original slot and raw link target in `origin.json`.
-`sync --no-pull` also relocates any journal made by the prior in-root layout,
-or refuses rather than claiming a clean runtime if it cannot verify that
-relocation. `doctor` reports an in-root legacy journal as blocking
-`LEGACY-RECOVERY` until that sync completes.
-It verifies that the named journal is still the exact directory it holds
-and that the runtime-root path still names its held directory before reporting
-that path; if another same-user process renames either one, it fails without
-claiming the stale location as a receipt. The cooperative lock serializes
-normal Skillbox writers, but no local tool can preserve a recovery link after a
-separate same-user process deletes it after retirement completes.
-Each normal mutating command takes one short cooperative lock before it reads
-the manifest, so a waiting `sync` cannot revive an alias retired by another
-Skillbox command. Retirement additionally uses the operating system's
-no-replace move primitive: a non-cooperating filesystem change is captured or
-refused and reported, never overwritten. Skillbox deliberately leaves hidden
-recovery journals behind on a failed retirement rather than racing a cleanup.
-Skillbox also refuses to create or promote a skill into a source that excludes
-its name. `rm` remains the deliberately broad manual unlink command. Exclusion
-is per source, so use `retire` to preflight every configured source before
-calling a route fully retired.
+`update` and the default `sync` run `git pull --ff-only` against each distinct Git checkout. `update --dry-run` runs `git fetch` to preview incoming commits and changed files without modifying the working tree. Use `sync --no-pull` for a local-only relink and prune pass.
+
+Before `sync` migrates recovery journals, relinks, or prunes, it checks every declared Git source and re-checks after computing the mount plan. Plain non-Git folders remain usable for local experiments; `doctor --strict` flags them as `SOURCE-NOT-GIT`.
+
+| Diagnostic kind | Default `doctor` | `doctor --strict` | Meaning |
+| --- | --- | --- | --- |
+| `BROKEN` | Blocking | Blocking | Dangling symlink in a runtime root |
+| `MISSING` | Blocking | Blocking | Installed skill is absent from one or more target runtimes |
+| `DRIFTED` | Blocking | Blocking | Symlink target disagrees with the winning source or targets an excluded host |
+| `MISSING-ROOT` | Blocking | Blocking | Configured `[roots]` directory does not exist |
+| `PARITY` | Blocking | Blocking | `SKILL.md` SHA-256 differs across mounted runtimes |
+| `OCCUPIED` | Blocking | Blocking | Real file or directory blocks a skill mount |
+| `LEGACY-RECOVERY` | Blocking | Blocking | Legacy in-root recovery directory remains; run `skillbox sync --no-pull` |
+| `UNMANAGED` | Informational | Blocking | Symlink in a runtime root is not owned by any source or `external` |
+| `SHADOWED` | Informational | Blocking | Multiple sources define the same skill name |
+| `PATH-SHADOW` | Informational | Blocking | Another `skillbox` executable appears on `PATH` |
+| `SOURCE-MISSING` | Informational | Blocking | Configured source path does not exist |
+| `SOURCE-NOT-GIT` | Informational | Blocking | Source path is not inside a Git clone |
+| `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |
+| `SOURCE-DETACHED` | Informational | Blocking | Git source is on a detached `HEAD` |
+| `SOURCE-WORKTREE` | Informational | Blocking | Git source is a linked worktree rather than a normal clone |
+| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Git branch has no tracking upstream configured |
+| `SOURCE-AHEAD` | Informational | Blocking | Local branch has unpushed commits ahead of upstream |
+| `SOURCE-BEHIND` | Informational | Blocking | Local branch is behind its upstream ref |
+| `SOURCE-DIVERGED` | Informational | Blocking | Local branch is both ahead of and behind upstream |
+
+`doctor` source checks are completely read-only and offline, comparing `HEAD` against the local remote-tracking ref. Run `skillbox update --dry-run` first when you need a fresh network observation.
+
+## Atomic retirement and out-of-root recovery journals
+
+To retire a skill alias without deleting its source directory:
+
+1. Add `exclude = ["old-alias"]` to `[sources.<id>]` (or narrow `hosts = [...]`).
+2. Run `skillbox retire old-alias --source <id>`.
+3. Run `skillbox sync --no-pull` and `skillbox doctor --strict`.
+
+Safety guarantees enforced by `retire` and mutating commands:
+
+- **Cooperative locking:** Every mutating command acquires an exclusive non-blocking `flock` on `$SKILLBOX_STATE_DIR/.skillbox-mutation.lock` (`O_NOFOLLOW | O_CLOEXEC`, `0600`) before reading the manifest, serializing concurrent Skillbox invocations.
+- **Strict ownership preflight:** `retire` parks only symlinks that resolve to the exact named source leaf. It refuses `external` names, real files or directories, foreign symlinks, or any active source that could repopulate a retiring root on `sync`. Aliased runtime roots pointing to the same physical directory are parked once.
+- **Kernel no-replace moves:** Runtime slot removal and retirement use directory file descriptors (`O_DIRECTORY | O_NOFOLLOW`) with macOS `renameatx_np(RENAME_EXCL)` or Linux `renameat2(RENAME_NOREPLACE)`. A non-cooperating process racing a slot with a real file or directory is captured and preserved rather than overwritten or deleted.
+- **Out-of-root recovery root:** Retired links are moved to private `0700` journals under `$SKILLBOX_STATE_DIR/recovery` (typically `~/.skillbox/recovery`). Skillbox verifies the recovery root sits strictly outside every configured runtime root so recursive compatibility loaders cannot rediscover parked `SKILL.md` files.
+- **Relative symlink rebasing and receipts:** Each journal stores `origin.json` (original slot and raw target). If a retired symlink had a relative target, the original spelling is preserved as `raw-mount` and `mount` is rewritten to the verified absolute target.
+- **Legacy migration:** `sync --no-pull` relocates legacy v1.0.0 in-root recovery journals into `$SKILLBOX_STATE_DIR/recovery`, refusing if verification fails.
+
+## Private-boundary scrub and org marketplace off-ramp
+
+Before a skill moves to another source or emits an org plugin manifest, `scrub` checks three boundary markers:
+
+1. **Content markers in `SKILL.md`:** `KEEP-PRIVATE`, `keep-private: true`, or `visibility: private` (case-insensitive).
+2. **Marker file:** `.keep-private` inside the skill folder.
+3. **Private name suffixes:** Configured via top-level `private_suffixes = [...]` in `skills.toml` or `$SKILLBOX_PRIVATE_SUFFIXES` (comma-separated). Defaults to `["-private", "-local"]`.
+
+`skillbox scrub` prints every matching skill and path, exiting `1` unless `--dry-run` is passed. `skillbox promote` refuses any blocked skill.
+
+`skillbox promote <name> --to org` writes `.claude-plugin/plugin.json` into the skill folder (preserving an existing version if present) and prints the `marketplace.json` snippet plus a `gh pr create --draft` command for `$SKILLBOX_ORG_REPO`. Skillbox never opens, pushes, or publishes that pull request.
+
 ## Runtime roots
 
 | Root | Runtime |
-|---|---|
+| --- | --- |
 | `~/.claude/skills` | Claude Code |
-| `~/.agents/skills` | Codex shared skill directory |
+| `~/.agents/skills` | Codex canonical skill directory |
 | `~/.cursor/skills` | Cursor |
 | `~/.gemini/config/skills` | Antigravity |
-| `~/.grok/skills` | Grok |
+| `~/.grok/skills` | Grok CLI |
 | `~/.hermes/skills` | Hermes |
-| `~/.codex/skills` | Legacy Codex/Cursor-compat directory; not scanned by Codex |
+| `~/.codex/skills` | Optional legacy compatibility directory (not scanned by Codex) |
 
-## Configuration
+## Environment variables
 
 | Env var | Purpose |
-|---|---|
-| `SKILLBOX_MANIFEST` | path to the manifest (default `~/.skillbox/skills.toml`) |
-| `SKILLBOX_STATE_DIR` | runtime lock and recovery directory (default: the manifest directory); set this when the manifest is read from a source-controlled checkout |
-| `SKILLBOX_ORG_REPO` | `owner/repo` of your plugin marketplace for `promote --to org` |
-| `SKILLBOX_DEFAULT_SOURCE` | default source id for `skillbox new` (default `personal`) |
+| --- | --- |
+| `SKILLBOX_MANIFEST` | Path to the manifest (default `~/.skillbox/skills.toml`) |
+| `SKILLBOX_STATE_DIR` | Lock and recovery directory (default: manifest parent directory); set this when reading a manifest from a version-controlled repository |
+| `SKILLBOX_DEFAULT_SOURCE` | Default source ID for `skillbox new` (default `personal`) |
+| `SKILLBOX_PRIVATE_SUFFIXES` | Comma-separated private skill suffixes overriding manifest `private_suffixes` (default `-private,-local`) |
+| `SKILLBOX_ORG_REPO` | `owner/repo` of your Claude Code plugin marketplace for `promote --to org` |
 
-See [skills.toml.example](../skills.toml.example) for the manifest shape. Sources are **local paths only**.
+See [skills.toml.example](../skills.toml.example) for the complete manifest layout.
 
-Set `hosts = ["cursor"]` in a source table to mount that source only in the
-`cursor` root. Host names must be distinct existing `[roots]` keys; an empty
-list is invalid. Omit `hosts` to keep mounting in every root. Source precedence
-still elects one winner for each skill across the manifest. `add` and `sync`
-refuse existing same-name links outside that winner's target hosts, and `doctor`
-reports them as drift. `skillbox retire <name> --source <id>` parks that source's
-mounts only in excluded physical roots while preserving allowed roots. An
-allowed host alias protects its shared physical root. A global `exclude` entry
-still selects every configured root. Retirement refuses observed changes to
-configured root aliases, retaining captured entries for recovery if a change
-arrives after a move. A separate process can change an alias after the final
-check; the cooperative lock only serializes normal Skillbox writers.
+## Uninstall
 
+Unmounting removes only symlinks from runtime roots. Source skill folders and Git repositories are never deleted.
 
+```sh
+# 1. Unmount skills from runtime roots (optional)
+skillbox list
+skillbox rm <name>
 
-
-## Related tools
-
-- [Claudux](https://github.com/firstbitelabsllc/claudux) — keeps a VitePress docs site current as the code changes, using your own Claude or Codex CLI.
+# 2. Remove the CLI package or symlink and optional config
+pipx uninstall skillbox 2>/dev/null || pip uninstall -y skillbox 2>/dev/null || true
+readlink ~/.local/bin/skillbox
+test -L ~/.local/bin/skillbox && rm ~/.local/bin/skillbox
+rm -f ~/.skillbox/skills.toml
+rmdir ~/.skillbox 2>/dev/null || true
+```

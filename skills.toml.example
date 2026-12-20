@@ -1,15 +1,19 @@
-# skillbox manifest — copy to ~/.skillbox/skills.toml and adjust paths.
+# Skillbox manifest example. Copy to ~/.skillbox/skills.toml and adjust paths.
 # For a fail-closed host contract, point every source at a clean, branch-backed
-# normal Git clone with an upstream, avoid duplicate skill names, and verify with
-# `skillbox update --dry-run && skillbox doctor --strict`.
-# Priority: lower number wins name collisions (first-wins overlay; earlier wins).
+# normal Git clone with an upstream, avoid duplicate skill names, and verify with:
+#   skillbox update --dry-run && skillbox doctor --strict
+#
+# Priority: lower number wins name collisions (first-wins overlay).
 # Roots: one per agent runtime. Codex reads ~/.agents/skills (canonical);
-# ~/.codex/skills is kept only for Cursor-compat / legacy and is NOT scanned by Codex.
+# ~/.codex/skills is legacy compatibility only and is not scanned by Codex.
 
-# Links another installer owns (a native plugin manager, for example). Doctor
-# stops reporting them, and sync never mounts over them even when a source ships
-# the same name. Must sit above [roots].
-# external = ["remote"]
+# Links owned by another installer (for example a native plugin manager).
+# Doctor ignores them and sync never mounts over or prunes them. Must sit above [roots].
+# external = ["native-plugin-skill"]
+
+# Skill name suffixes blocked by `skillbox scrub` and `skillbox promote`.
+# Defaults to ["-private", "-local"] when omitted (overridable via $SKILLBOX_PRIVATE_SUFFIXES).
+# private_suffixes = ["-private", "-local"]
 
 [roots]
 claude      = "~/.claude/skills"
@@ -21,36 +25,31 @@ hermes      = "~/.hermes/skills"
 # Optional legacy compatibility root (not scanned by Codex):
 # codex_legacy = "~/.codex/skills"
 
-# A shared/team skills repo (highest precedence — wins name collisions).
+# Shared team skills repository (highest precedence: wins name collisions).
 [sources.shared]
 path = "~/src/team-skills/skills"
 priority = 1
-# Keep a compatibility folder in the source tree without exposing it to any
-# runtime root. First run `skillbox retire legacy-alias --source shared`, then `sync --no-pull`
-# will not recreate it.
+# Hide a retired alias without deleting its source directory:
 # exclude = ["legacy-alias"]
-# Optional: mount this source only in the named [roots] entries, for example
-# when the other hosts install its native plugin. Omit to mount in every root.
+# Restrict mounts to specific [roots] keys (omit to mount in every root):
 # hosts = ["cursor"]
-# An existing link on another host is drift: inspect it and remove it explicitly.
-# `retire` still checks every root when cleaning an explicitly excluded skill.
 
-# Your own skills repo. `skillbox new` lands here by default
-# (override the default id with $SKILLBOX_DEFAULT_SOURCE).
+# Personal skills repository. `skillbox new` creates skills here by default
+# (override the default source id with $SKILLBOX_DEFAULT_SOURCE).
 [sources.personal]
 path = "~/src/my-skills/skills"
 priority = 2
 
-# A single-skill repo: the repo root IS one skill (a top-level SKILL.md).
+# Single-skill repository where the repo root itself contains SKILL.md.
 [sources.solo]
 path = "~/src/solo-skill"
 priority = 3
 single_skill = "solo"
 
-# A teammate's repo cloned locally, as a selective-pull source:
+# Selective local source (for example a teammate's clone):
 # [sources.coworker]
 # path = "~/src/coworker-skills/skills"
 # priority = 50
-# Then:  skillbox add <one-skill> --source coworker   (mounts just that one skill)
+# Mount one skill selectively with: skillbox add <name> --source coworker
 #
-# skillbox sources are LOCAL paths only — your repos and any repo already on disk.
+# Sources are local filesystem paths only.

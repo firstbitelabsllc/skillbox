@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Deterministic unit, security, race-safety, and headless scale tests for Skillbox.
+
+Stdlib only (Python 3.11+). Never reads or mutates the caller's real $HOME or
+~/.skillbox directory. Run via `python3 tests/test_unit.py` or `bash tests/run_all.sh`.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BIN_PATH = REPO_ROOT / "bin" / "skillbox.py"
+
+
+def _load_skillbox_module():
+    spec = importlib.util.spec_from_file_location("skillbox_under_test", BIN_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Skillbox Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _init_git_repo_with_upstream(repo: Path, remote: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+    remote.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "-u", "origin", "main")
+
+
+def _write_skill(parent: Path, name: str, body: str = "") -> Path:
+    folder = parent / name
+    folder.mkdir(parents=True, exist_ok=True)
+    content = (
+        f"---\nname: {name}\ndescription: Test skill {name}\n---\n"
+        f"# {name}\n{body}\n"
+    )
+    (folder / "SKILL.md").write_text(content, encoding="utf-8")
+    return folder
+
+
+class SkillboxTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="skillbox-unit-")
+        self.root = Path(self._tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.manifest = self.root / "skills.toml"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_cli(
+        self,
+        *args: str,
+        manifest: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "SKILLBOX_MANIFEST": str(manifest or self.manifest),
+            "SKILLBOX_STATE_DIR": str(self.state),
+            "PATH": "/usr/bin:/bin",
+        }
+        env.pop("SKILLBOX_PRIVATE_SUFFIXES", None)
+        env.pop("SKILLBOX_ORG_REPO", None)
+        env.pop("SKILLBOX_DEFAULT_SOURCE", None)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, str(BIN_PATH), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def write_manifest(self, text: str) -> Path:
+        self.manifest.write_text(text, encoding="utf-8")
+        return self.manifest
+
+
+class TestIdentityAndFailClosedCLI(SkillboxTestCase):
+    def test_version_single_source_of_truth(self) -> None:
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        pkg_version = pyproject["project"]["version"]
+        mod = _load_skillbox_module()
+        self.assertEqual(mod.VERSION, pkg_version)
+
+        # --version works with no manifest present
+        res = self.run_cli("--version", manifest=self.root / "does-not-exist.toml")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), f"skillbox {pkg_version}")
+
+        # Package wrapper version matches too
+        mod_res = subprocess.run(
+            [sys.executable, "-m", "skillbox", "--version"],
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(mod_res.returncode, 0, mod_res.stderr)
+        self.assertEqual(mod_res.stdout.strip(), f"skillbox {pkg_version}")
+
+    def test_require_name_blocks_path_traversal_and_invalid_segments(self) -> None:
+        mod = _load_skillbox_module()
+        for good in ("alpha", "a1_b.c-d", "A" * 64):
+            self.assertEqual(mod.require_name(good), good)
+        for bad in ("", "../escape", "/etc/passwd", "a/b", "foo..bar", ".hidden", "-dash", "x" * 65, "a b"):
+            with self.assertRaises(SystemExit, msg=f"expected rejection for {bad!r}"):
+                mod.require_name(bad)
+
+    def test_unknown_options_and_help_fail_closed_before_manifest(self) -> None:
+        missing = self.root / "missing.toml"
+        help_res = self.run_cli("--help", manifest=missing)
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("skillbox status [--json]", help_res.stdout)
+
+        sub_help = self.run_cli("doctor", "--help", manifest=missing)
+        self.assertEqual(sub_help.returncode, 0)
+
+        for bad_args in (
+            ("not-a-verb",),
+            ("sync", "--bogus"),
+            ("doctor", "--strict", "--unknown"),
+            ("new", "alpha", "--repo"),
+            ("promote", "alpha", "--to"),
+            ("--version", "--extra"),
+            ("--help", "--extra"),
+        ):
+            res = self.run_cli(*bad_args, manifest=missing)
+            self.assertNotEqual(res.returncode, 0, f"{bad_args} unexpectedly succeeded")
+
+    def test_manifest_validation_fails_closed(self) -> None:
+        r = self.root / "r"
+        r.mkdir()
+        cases = [
+            ("missing roots", "[sources.a]\npath = '/tmp'\n"),
+            ("relative source", f"[roots]\nclaude = {json.dumps(str(r))}\n[sources.a]\npath = 'rel/skills'\n"),
+            (
+                "duplicate exclude",
+                f"[roots]\nclaude = {json.dumps(str(r))}\n"
+                f"[sources.a]\npath = {json.dumps(str(self.root))}\nexclude = ['x', 'x']\n",
+            ),
+            (
+                "empty hosts",
+                f"[roots]\nclaude = {json.dumps(str(r))}\n"
+                f"[sources.a]\npath = {json.dumps(str(self.root))}\nhosts = []\n",
+            ),
+            (
+                "unknown host",
+                f"[roots]\nclaude = {json.dumps(str(r))}\n"
+                f"[sources.a]\npath = {json.dumps(str(self.root))}\nhosts = ['cursor']\n",
+            ),
+            (
+                "bad private_suffixes type",
+                f"private_suffixes = '-private'\n[roots]\nclaude = {json.dumps(str(r))}\n",
+            ),
+            (
+                "bad private_suffixes traversal",
+                f"private_suffixes = ['../bad']\n[roots]\nclaude = {json.dumps(str(r))}\n",
+            ),
+        ]
+        for label, toml_text in cases:
+            self.write_manifest(toml_text)
+            res = self.run_cli("list")
+            self.assertNotEqual(res.returncode, 0, f"{label} should fail closed")
+
+
+class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
+    def _setup_two_repos(self) -> tuple[Path, Path, Path, Path]:
+        r_claude = self.root / "roots" / "claude"
+        r_codex = self.root / "roots" / "codex"
+        r_claude.mkdir(parents=True)
+        r_codex.mkdir(parents=True)
+
+        team_repo = self.root / "team"
+        personal_repo = self.root / "personal"
+        _write_skill(team_repo / "skills", "shared-skill")
+        _write_skill(personal_repo / "skills", "promotable")
+        _write_skill(personal_repo / "skills", "secret-private")
+        _write_skill(personal_repo / "skills", "local-only-local")
+        _write_skill(personal_repo / "skills", "marked-body", "KEEP-PRIVATE: internal notes")
+        dot_priv = _write_skill(personal_repo / "skills", "dot-marked")
+        (dot_priv / ".keep-private").write_text("", encoding="utf-8")
+
+        _init_git_repo_with_upstream(team_repo, self.root / "remotes" / "team.git")
+        _init_git_repo_with_upstream(personal_repo, self.root / "remotes" / "personal.git")
+
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.team]\npath = {json.dumps(str(team_repo / 'skills'))}\npriority = 1\n\n"
+            f"[sources.personal]\npath = {json.dumps(str(personal_repo / 'skills'))}\npriority = 2\n"
+        )
+        return r_claude, r_codex, team_repo, personal_repo
+
+    def test_scrub_and_promote_boundaries(self) -> None:
+        r_claude, r_codex, team_repo, personal_repo = self._setup_two_repos()
+
+        # Default scrub blocks -private, -local, KEEP-PRIVATE, and .keep-private
+        res = self.run_cli("scrub", "--json")
+        self.assertEqual(res.returncode, 1)
+        findings = {item["name"]: item["reasons"] for item in json.loads(res.stdout)}
+        self.assertEqual(set(findings), {"secret-private", "local-only-local", "marked-body", "dot-marked"})
+
+        # --dry-run exits 0 even with findings
+        dry = self.run_cli("scrub", "--dry-run")
+        self.assertEqual(dry.returncode, 0)
+        self.assertIn("WOULD-LEAK secret-private", dry.stdout)
+
+        # Custom suffix via env var overrides defaults
+        custom = self.run_cli(
+            "scrub",
+            "--json",
+            extra_env={"SKILLBOX_PRIVATE_SUFFIXES": "-corp"},
+        )
+        self.assertEqual(custom.returncode, 1)
+        custom_names = {item["name"] for item in json.loads(custom.stdout)}
+        self.assertEqual(custom_names, {"marked-body", "dot-marked"})
+
+        # Promote refuses private skill and leaves folder untouched
+        blocked = self.run_cli("promote", "secret-private", "--to", "team")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertTrue((personal_repo / "skills" / "secret-private").is_dir())
+        self.assertFalse((team_repo / "skills" / "secret-private").exists())
+
+        # Promote moves clean skill personal -> team and relinks both roots, then reverses cleanly
+        ok = self.run_cli("promote", "promotable", "--to", "team")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue((team_repo / "skills" / "promotable").is_dir())
+        self.assertFalse((personal_repo / "skills" / "promotable").exists())
+        self.assertEqual(os.readlink(r_claude / "promotable"), str(team_repo / "skills" / "promotable"))
+        self.assertEqual(os.readlink(r_codex / "promotable"), str(team_repo / "skills" / "promotable"))
+
+        rev = self.run_cli("promote", "promotable", "--to", "personal")
+        self.assertEqual(rev.returncode, 0, rev.stderr)
+        self.assertTrue((personal_repo / "skills" / "promotable").is_dir())
+        self.assertEqual(os.readlink(r_claude / "promotable"), str(personal_repo / "skills" / "promotable"))
+
+        # promote --to org requires SKILLBOX_ORG_REPO, blocks private skills, and writes idempotent plugin.json
+        no_org = self.run_cli("promote", "promotable", "--to", "org")
+        self.assertNotEqual(no_org.returncode, 0)
+
+        org_block = self.run_cli(
+            "promote", "marked-body", "--to", "org", extra_env={"SKILLBOX_ORG_REPO": "acme/plugins"}
+        )
+        self.assertNotEqual(org_block.returncode, 0)
+
+        org_ok = self.run_cli(
+            "promote", "promotable", "--to", "org", extra_env={"SKILLBOX_ORG_REPO": "acme/plugins"}
+        )
+        self.assertEqual(org_ok.returncode, 0, org_ok.stderr)
+        self.assertIn("gh pr create --draft --repo acme/plugins", org_ok.stdout)
+        plugin_json = personal_repo / "skills" / "promotable" / ".claude-plugin" / "plugin.json"
+        self.assertTrue(plugin_json.is_file())
+        data = json.loads(plugin_json.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], "0.1.0")
+        data["version"] = "0.2.0"
+        plugin_json.write_text(json.dumps(data), encoding="utf-8")
+        org_again = self.run_cli(
+            "promote", "promotable", "--to", "org", extra_env={"SKILLBOX_ORG_REPO": "acme/plugins"}
+        )
+        self.assertEqual(org_again.returncode, 0)
+        self.assertEqual(json.loads(plugin_json.read_text(encoding="utf-8"))["version"], "0.2.0")
+
+    def test_source_add_rm_preserves_comments_and_git_diff_log(self) -> None:
+        _, _, _, personal_repo = self._setup_two_repos()
+
+        # diff and log are read-only
+        clean_diff = self.run_cli("diff", "promotable")
+        self.assertEqual(clean_diff.returncode, 0)
+        self.assertIn("no uncommitted changes", clean_diff.stdout)
+
+        (personal_repo / "skills" / "promotable" / "SKILL.md").write_text(
+            "---\nname: promotable\ndescription: edited\n---\n# promotable\nedited\n",
+            encoding="utf-8",
+        )
+        dirty_diff = self.run_cli("diff", "promotable")
+        self.assertEqual(dirty_diff.returncode, 0)
+        self.assertIn("+edited", dirty_diff.stdout)
+
+        log_res = self.run_cli("log", "promotable")
+        self.assertEqual(log_res.returncode, 0)
+        self.assertIn("init", log_res.stdout)
+
+        # source add + source rm preserves surrounding comments
+        extra = self.root / "extra-repo"
+        _write_skill(extra / "skills", "bonus")
+        add_res = self.run_cli("source", "add", "coworker", str(extra))
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        self.assertIn("priority 12", add_res.stdout)
+
+        self.manifest.write_text(
+            self.manifest.read_text(encoding="utf-8") + "\n# trailing user comment\n",
+            encoding="utf-8",
+        )
+        rm_res = self.run_cli("source", "rm", "coworker")
+        self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
+        after = self.manifest.read_text(encoding="utf-8")
+        self.assertNotIn("[sources.coworker]", after)
+        self.assertIn("# trailing user comment", after)
+
+
+class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):
+    def test_doctor_strict_detects_git_source_and_mount_defects(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_codex = self.root / "roots" / "codex"
+        r_claude.mkdir(parents=True)
+        r_codex.mkdir(parents=True)
+
+        repo = self.root / "repo"
+        _write_skill(repo / "skills", "alpha")
+        _init_git_repo_with_upstream(repo, self.root / "remotes" / "repo.git")
+
+        plain = self.root / "plain"
+        _write_skill(plain, "plain-skill")
+
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.git_src]\npath = {json.dumps(str(repo / 'skills'))}\npriority = 1\n\n"
+            f"[sources.plain_src]\npath = {json.dumps(str(plain))}\npriority = 2\n\n"
+            f"[sources.gone_src]\npath = {json.dumps(str(self.root / 'missing'))}\npriority = 3\n"
+        )
+
+        # Ahead commit -> SOURCE-AHEAD refuses sync --no-pull before touching mounts
+        (repo / "note.txt").write_text("ahead\n", encoding="utf-8")
+        _git(repo, "add", "note.txt")
+        _git(repo, "commit", "-q", "-m", "ahead")
+        sync_ahead = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(sync_ahead.returncode, 0)
+        self.assertIn("SOURCE-AHEAD", sync_ahead.stderr)
+        self.assertFalse((r_claude / "alpha").exists())
+
+        doc = self.run_cli("doctor", "--strict", "--json")
+        self.assertEqual(doc.returncode, 1)
+        kinds = {p["kind"] for p in json.loads(doc.stdout)["problems"]}
+        self.assertTrue({"SOURCE-AHEAD", "SOURCE-NOT-GIT", "SOURCE-MISSING"}.issubset(kinds), kinds)
+
+        # Detached HEAD -> SOURCE-DETACHED
+        _git(repo, "checkout", "-q", "--detach", "HEAD")
+        doc_det = self.run_cli("doctor", "--strict", "--json")
+        kinds_det = {p["kind"] for p in json.loads(doc_det.stdout)["problems"]}
+        self.assertIn("SOURCE-DETACHED", kinds_det)
+
+        # Linked worktree -> SOURCE-WORKTREE
+        _git(repo, "checkout", "-q", "main")
+        wt = self.root / "linked-wt"
+        _git(repo, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.wt]\npath = {json.dumps(str(wt / 'skills'))}\npriority = 1\n"
+        )
+        doc_wt = self.run_cli("doctor", "--strict", "--json")
+        kinds_wt = {p["kind"] for p in json.loads(doc_wt.stdout)["problems"]}
+        self.assertIn("SOURCE-WORKTREE", kinds_wt)
+
+        # OCCUPIED + BROKEN + PARITY + PATH-SHADOW
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.git_src]\npath = {json.dumps(str(repo / 'skills'))}\npriority = 1\n"
+        )
+        (r_claude / "alpha").mkdir()
+        (r_claude / "dangling").symlink_to(self.root / "no-such-target")
+        alt = _write_skill(self.root / "alt", "alpha", "different content")
+        (r_codex / "alpha").symlink_to(alt)
+        shadow_bin_dir = self.root / "fake-bin"
+        shadow_bin_dir.mkdir()
+        shadow_bin = shadow_bin_dir / "skillbox"
+        shadow_bin.write_text("#!/bin/sh\necho shadow\n", encoding="utf-8")
+        shadow_bin.chmod(0o755)
+
+        doc_defects = self.run_cli(
+            "doctor",
+            "--strict",
+            "--json",
+            extra_env={"PATH": f"{shadow_bin_dir}:/usr/bin:/bin"},
+        )
+        kinds_defects = {p["kind"] for p in json.loads(doc_defects.stdout)["problems"]}
+        self.assertTrue({"OCCUPIED", "BROKEN", "DRIFTED", "PATH-SHADOW"}.issubset(kinds_defects), kinds_defects)
+
+    def test_remove_slot_symlink_preserves_real_files_and_changed_targets(self) -> None:
+        mod = _load_skillbox_module()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+
+        # Real directory must be preserved
+        real_dir = runtime / "real-skill"
+        real_dir.mkdir()
+        (real_dir / "SKILL.md").write_text("precious\n", encoding="utf-8")
+        state, path = mod._remove_slot_symlink(runtime, "real-skill")
+        self.assertEqual(state, "preserved")
+        self.assertEqual(path, str(real_dir))
+        self.assertEqual((real_dir / "SKILL.md").read_text(encoding="utf-8"), "precious\n")
+
+        # Symlink whose target differs from expected_target must be restored, not deleted
+        t1 = self.root / "t1"
+        t2 = self.root / "t2"
+        t1.mkdir()
+        t2.mkdir()
+        slot = runtime / "moved"
+        slot.symlink_to(t2)
+        state, seen = mod._remove_slot_symlink(runtime, "moved", expected_target=str(t1))
+        self.assertEqual(state, "changed")
+        self.assertEqual(seen, str(t2))
+        self.assertTrue(slot.is_symlink())
+        self.assertEqual(os.readlink(slot), str(t2))
+
+    def test_legacy_recovery_journal_migrates_out_of_root_with_relative_rebase(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        repo = self.root / "repo"
+        skill_dir = _write_skill(repo / "skills", "alpha")
+        _init_git_repo_with_upstream(repo, self.root / "remotes" / "repo.git")
+
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.main]\npath = {json.dumps(str(repo / 'skills'))}\npriority = 1\n"
+        )
+
+        # Simulate a v1.0.0 in-root legacy recovery journal with a relative mount symlink
+        journal_name = ".skillbox-retire-old-" + ("a" * 32)
+        legacy = r_claude / journal_name
+        legacy.mkdir(mode=0o700)
+        rel_target = os.path.relpath(skill_dir, r_claude)
+        (legacy / "mount").symlink_to(rel_target)
+
+        doc_before = self.run_cli("doctor", "--json")
+        self.assertEqual(doc_before.returncode, 1)
+        self.assertIn("LEGACY-RECOVERY", {p["kind"] for p in json.loads(doc_before.stdout)["problems"]})
+
+        synced = self.run_cli("sync", "--no-pull")
+        self.assertEqual(synced.returncode, 0, synced.stderr)
+        self.assertIn("recovery-migrated=1", synced.stdout)
+        self.assertFalse(legacy.exists())
+
+        migrated = self.state / "recovery" / journal_name
+        self.assertTrue(migrated.is_dir())
+        self.assertEqual(os.readlink(migrated / "raw-mount"), rel_target)
+        self.assertEqual((migrated / "mount").resolve(), skill_dir.resolve())
+
+        doc_after = self.run_cli("doctor", "--strict", "--json")
+        self.assertEqual(doc_after.returncode, 0, doc_after.stdout)
+
+    def test_mutation_lock_fails_closed_when_held(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        repo = self.root / "repo"
+        _write_skill(repo / "skills", "alpha")
+        _init_git_repo_with_upstream(repo, self.root / "remotes" / "repo.git")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.main]\npath = {json.dumps(str(repo / 'skills'))}\npriority = 1\n"
+        )
+
+        lock_path = self.state / ".skillbox-mutation.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res = self.run_cli("sync", "--no-pull")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("another Skillbox mutation is active", res.stderr)
+            self.assertFalse((r_claude / "alpha").exists())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+class TestHeadlessScaleAndDemo(SkillboxTestCase):
+    def test_scale_150_skills_across_6_runtimes_headless(self) -> None:
+        host_names = ("claude", "codex", "cursor", "antigravity", "grok", "hermes")
+        roots = {h: self.root / "roots" / h for h in host_names}
+        for folder in roots.values():
+            folder.mkdir(parents=True)
+
+        repo_a = self.root / "repo-a"
+        repo_b = self.root / "repo-b"
+        for i in range(100):
+            _write_skill(repo_a / "skills", f"team-skill-{i:03d}")
+        for i in range(50):
+            _write_skill(repo_b / "skills", f"personal-skill-{i:03d}")
+        _init_git_repo_with_upstream(repo_a, self.root / "remotes" / "repo-a.git")
+        _init_git_repo_with_upstream(repo_b, self.root / "remotes" / "repo-b.git")
+
+        manifest_lines = ["[roots]"] + [f"{h} = {json.dumps(str(p))}" for h, p in roots.items()]
+        manifest_lines += [
+            "",
+            "[sources.team]",
+            f"path = {json.dumps(str(repo_a / 'skills'))}",
+            "priority = 1",
+            "",
+            "[sources.personal]",
+            f"path = {json.dumps(str(repo_b / 'skills'))}",
+            "priority = 2",
+        ]
+        self.write_manifest("\n".join(manifest_lines) + "\n")
+
+        t0 = time.monotonic()
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        self.assertIn("150 skills resolved · linked=900", sync_res.stdout)
+
+        status_res = self.run_cli("status", "--json")
+        self.assertEqual(status_res.returncode, 0, status_res.stderr)
+        status = json.loads(status_res.stdout)
+        self.assertEqual(status["roots_total"], 6)
+        self.assertEqual(status["roots_present"], 6)
+        self.assertEqual(status["skills_installed"], 150)
+        self.assertTrue(status["healthy"])
+        self.assertTrue(status["parity_ok"])
+
+        doc_res = self.run_cli("doctor", "--strict", "--json")
+        elapsed = time.monotonic() - t0
+        self.assertEqual(doc_res.returncode, 0, doc_res.stdout)
+        doc = json.loads(doc_res.stdout)
+        self.assertEqual(doc["skills_installed"], 150)
+        self.assertEqual(doc["blocking"], 0)
+        self.assertEqual(doc["problems"], [])
+        self.assertLess(elapsed, 10.0, f"150x6 sync+status+strict doctor took {elapsed:.2f}s")
+
+    def test_examples_demo_end_to_end(self) -> None:
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "examples" / "demo.py")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("doctor: clean (1 skills across 3 runtimes)", res.stdout)
+        self.assertIn("Demo passed.", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
