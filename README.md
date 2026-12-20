@@ -4,8 +4,8 @@
 
 **One skill folder. Every tool.**
 
-Link your skills into Claude Code, Codex, and Cursor. Edit the source once.
-Each tool reads the same files.
+Link your skills into Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes.
+Edit the source once. Each tool reads the same files.
 
 ![A native Claude Code session demonstrating Skillbox in isolated folders](docs/skillbox-agent-demo.png)
 
@@ -44,23 +44,45 @@ folder; use a Git clone for skills you want to version and share.
 
 For the full command reference, read [docs/reference.md](docs/reference.md).
 
-## Use your own skills
+## Install and initialize
 
-Add the command to your PATH. Installation links to this clone, so keep it in place.
+Install with `pipx`, `uvx`, or `pip` (Python 3.11+ stdlib only, zero runtime
+dependencies):
 
 ```sh
-mkdir -p ~/.local/bin ~/.skillbox
+pipx install git+https://github.com/firstbitelabsllc/skillbox.git
+# or run without installing globally:
+uvx --from git+https://github.com/firstbitelabsllc/skillbox.git skillbox --help
+# or install from a local clone:
+pip install .
+```
+
+You can also symlink `bin/skillbox.py` directly from a local clone:
+
+```sh
+mkdir -p ~/.local/bin
 ln -s "$PWD/bin/skillbox.py" ~/.local/bin/skillbox
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Create or edit `~/.skillbox/skills.toml` with the folders you use:
+Auto-detect your installed agent skill roots (`claude`, `codex`, `cursor`,
+`antigravity`, `grok`, `hermes`) and generate `~/.skillbox/skills.toml`:
+
+```sh
+skillbox init --dry-run                       # preview detected roots and manifest
+skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
+```
+
+Or create `~/.skillbox/skills.toml` manually with the folders you use:
 
 ```toml
 [roots]
 claude = "~/.claude/skills"
 codex = "~/.agents/skills"
 cursor = "~/.cursor/skills"
+antigravity = "~/.gemini/config/skills"
+grok = "~/.grok/skills"
+hermes = "~/.hermes/skills"
 
 [sources.personal]
 path = "~/src/my-skills/skills"
@@ -72,7 +94,7 @@ per skill, each with a `SKILL.md`. Then link and check:
 
 ```sh
 skillbox sync --no-pull
-skillbox doctor
+skillbox doctor --strict --json
 ```
 
 Read the source before mounting it. Skillbox checks links and source health;
@@ -86,9 +108,10 @@ clean, branch-backed production check.
 ## Everyday commands
 
 ```sh
-skillbox new explain --repo personal  # create a skill and link it
+skillbox init --dry-run              # preview detected hosts and starter manifest
+skillbox new explain --repo personal # create a skill and link it
 skillbox list                        # show skills and their source
-skillbox doctor                      # check links and source health
+skillbox doctor --strict --json      # check links and source health
 skillbox update --dry-run            # fetch and preview source changes
 ```
 

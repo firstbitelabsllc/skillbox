@@ -11,7 +11,8 @@ These steps unmount named runtime slots, then remove the CLI and optional config
 skillbox list                    # see what’s mounted
 skillbox rm <name>               # repeat per skill; or leave mounts if you still want them
 
-# 2) Remove the CLI symlink and optional config
+# 2) Remove the CLI install or symlink and optional config
+pipx uninstall skillbox 2>/dev/null || pip uninstall -y skillbox 2>/dev/null || true
 readlink ~/.local/bin/skillbox   # inspect before removing; it should name this clone
 test -L ~/.local/bin/skillbox && rm ~/.local/bin/skillbox
 rm -f ~/.skillbox/skills.toml    # optional; delete only if you want config gone
@@ -26,6 +27,8 @@ rmdir ~/.skillbox 2>/dev/null || true
 ## Verbs
 
 ```
+skillbox init [--dry-run] [--force] [--json] [--source PATH]
+                                    detect installed agent roots and write ~/.skillbox/skills.toml
 skillbox list                       installed skills + the source repo each resolves from
 skillbox new <name> [--repo ID]     scaffold a new skill and link it into every runtime
 skillbox add <name> [--source ID]   link an existing source skill into every runtime
@@ -110,7 +113,10 @@ calling a route fully retired.
 | `~/.claude/skills` | Claude Code |
 | `~/.agents/skills` | Codex shared skill directory |
 | `~/.cursor/skills` | Cursor |
-| `~/.codex/skills` | Host-specific Codex/Cursor installations; check your configured roots |
+| `~/.gemini/config/skills` | Antigravity |
+| `~/.grok/skills` | Grok |
+| `~/.hermes/skills` | Hermes |
+| `~/.codex/skills` | Legacy Codex/Cursor-compat directory; not scanned by Codex |
 
 ## Configuration
 

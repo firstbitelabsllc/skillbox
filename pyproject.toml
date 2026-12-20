@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skillbox"
+version = "1.1.1"
+description = "One SKILL.md folder, symlink-fanned into every AI coding-agent runtime."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "First Bite Labs" },
+]
+keywords = ["skills", "claude-code", "codex", "cursor", "antigravity", "ai-agents", "cli"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/firstbitelabsllc/skillbox"
+Repository = "https://github.com/firstbitelabsllc/skillbox"
+Issues = "https://github.com/firstbitelabsllc/skillbox/issues"
+
+[project.scripts]
+skillbox = "skillbox.cli:main"
+
+[tool.setuptools]
+packages = ["skillbox", "skillbox._bin"]
+
+[tool.setuptools.package-dir]
+skillbox = "skillbox"
+"skillbox._bin" = "bin"
