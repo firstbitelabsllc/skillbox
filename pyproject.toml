@@ -12,7 +12,10 @@ requires-python = ">=3.11"
 authors = [
     { name = "First Bite Labs" },
 ]
-keywords = ["skills", "claude-code", "codex", "cursor", "antigravity", "ai-agents", "cli"]
+maintainers = [
+    { name = "First Bite Labs" },
+]
+keywords = ["skills", "claude-code", "codex", "cursor", "antigravity", "ai-agents", "cli", "symlinks"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
@@ -24,13 +27,18 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Utilities",
 ]
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/firstbitelabsllc/skillbox"
+Documentation = "https://firstbitelabsllc.github.io/skillbox/"
 Repository = "https://github.com/firstbitelabsllc/skillbox"
 Issues = "https://github.com/firstbitelabsllc/skillbox/issues"
+Changelog = "https://github.com/firstbitelabsllc/skillbox/releases"
 
 [project.scripts]
 skillbox = "skillbox.cli:main"

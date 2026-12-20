@@ -17,6 +17,7 @@ Commands:
   skillbox diff <name>               the skill's uncommitted git diff (if its source repo has a .git)
   skillbox log <name>                the skill's commit history (recent versions of the folder)
   skillbox doctor [--json] [--strict] drift/parity + source health; strict refuses informational conflicts
+  skillbox status [--json]           read-only summary of roots, sources, skill count, and parity health
   skillbox scrub [<name>] [--to ID] [--dry-run]  audit private boundaries (KEEP-PRIVATE / *-leo); block promote leaks
   skillbox sync [--no-pull]          pull Git sources unless --no-pull; relink winners + prune
   skillbox update [--dry-run]        pull Git sources, or fetch-only preview with --dry-run
@@ -1751,6 +1752,60 @@ def cmd_doctor(roots, sources, as_json=False, strict=False):
     return 1 if blocking else 0
 
 
+def cmd_status(roots, sources, as_json=False):
+    problems, installed, collisions, parity = doctor_problems(roots, sources)
+    blocking = [p for p in problems if p[0] in _BLOCKING_DOCTOR_KINDS]
+    warnings = [p for p in problems if p[0] not in _BLOCKING_DOCTOR_KINDS]
+    parity_kinds = {"PARITY", "MISSING", "DRIFTED", "BROKEN", "MISSING-ROOT", "OCCUPIED"}
+    parity_ok = not any(p[0] in parity_kinds for p in problems)
+    healthy = len(blocking) == 0
+    roots_present = sum(1 for r in roots.values() if r.is_dir())
+    root_summary = {
+        k: {"path": str(v), "exists": v.is_dir()}
+        for k, v in roots.items()
+    }
+    source_summary = [
+        {
+            "id": s["id"],
+            "path": str(s["path"]),
+            "priority": s["priority"],
+            "exists": s["path"].is_dir(),
+        }
+        for s in sources
+    ]
+    if as_json:
+        print(json.dumps({
+            "manifest": str(MANIFEST),
+            "roots_total": len(roots),
+            "roots_present": roots_present,
+            "roots": root_summary,
+            "sources_count": len(sources),
+            "sources": source_summary,
+            "skills_installed": len(installed),
+            "shadows": len(collisions),
+            "blocking_problems": len(blocking),
+            "warnings": len(warnings),
+            "parity_ok": parity_ok,
+            "healthy": healthy,
+            "parity": parity,
+        }, indent=2))
+    else:
+        root_names = ", ".join(roots.keys()) if roots else "none"
+        source_names = ", ".join(s["id"] for s in sources) if sources else "none"
+        shadow_note = f" ({len(collisions)} shadow(s))" if collisions else ""
+        parity_text = (
+            "ok"
+            if healthy
+            else f"{len(blocking)} blocking problem(s); run `skillbox doctor` for details"
+        )
+        print(f"manifest: {MANIFEST}")
+        print(f"roots:    {roots_present}/{len(roots)} present ({root_names})")
+        print(f"sources:  {len(sources)} configured ({source_names})")
+        print(f"skills:   {len(installed)} installed{shadow_note}")
+        print(f"parity:   {parity_text}")
+    return 0 if healthy else 1
+
+
 def skill_description(path):
     try:
         for line in (path / "SKILL.md").read_text(errors="replace").split("\n")[:12]:
@@ -1936,6 +1991,8 @@ def _dispatch_command(args, roots, sources):
             as_json="--json" in args,
             strict="--strict" in args,
         ))
+    elif cmd == "status":
+        sys.exit(cmd_status(roots, sources, as_json="--json" in args))
     elif cmd == "sync":
         cmd_sync(roots, sources, no_pull="--no-pull" in args)
     elif cmd == "update":
@@ -2095,6 +2152,7 @@ _COMMAND_OPTIONS = {
     },
     ("doctor",): {"--json": False, "--strict": False},
     ("audit",): {"--json": False, "--strict": False},
+    ("status",): {"--json": False},
     ("sync",): {"--no-pull": False},
     ("update",): {"--dry-run": False},
 }
