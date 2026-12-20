@@ -38,3 +38,15 @@ jobs:
 
       - name: Hermetic suite
         run: bash tests/run_all.sh
+
+      - name: Packaging and CLI smoke
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --no-deps .
+          .ci-venv/bin/skillbox --version
+          .ci-venv/bin/skillbox --help >/dev/null
+          .ci-venv/bin/python -m skillbox --version
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME" .ci-venv' EXIT
+          mkdir -p "$TMP_HOME/.claude" "$TMP_HOME/.agents" "$TMP_HOME/.cursor" "$TMP_HOME/.gemini/config" "$TMP_HOME/.grok" "$TMP_HOME/.hermes"
+          HOME="$TMP_HOME" SKILLBOX_MANIFEST="$TMP_HOME/.skillbox/skills.toml" .ci-venv/bin/skillbox init --dry-run --json >/dev/null

@@ -12,10 +12,14 @@
 # external = ["remote"]
 
 [roots]
-claude = "~/.claude/skills"
-agents = "~/.agents/skills"
-cursor = "~/.cursor/skills"
-codex  = "~/.codex/skills"
+claude      = "~/.claude/skills"
+codex       = "~/.agents/skills"
+cursor      = "~/.cursor/skills"
+antigravity = "~/.gemini/config/skills"
+grok        = "~/.grok/skills"
+hermes      = "~/.hermes/skills"
+# Optional legacy compatibility root (not scanned by Codex):
+# codex_legacy = "~/.codex/skills"
 
 # A shared/team skills repo (highest precedence — wins name collisions).
 [sources.shared]
