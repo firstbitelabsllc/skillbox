@@ -12,7 +12,7 @@ Skillbox is a local package manager for AI-agent skill folders. Sources are path
 ## Local manifests
 
 - The fleet map is `~/.skillbox/skills.toml` (override with `$SKILLBOX_MANIFEST` for tests).
-- `[sources.*]` entries are **local filesystem paths** only — your repos and any clone already on disk. There is no remote “install from URL” path in the CLI.
+- `[sources.*]` entries are **local filesystem paths** only: your repos and any clone already on disk. There is no remote "install from URL" path in the CLI.
 - A malformed or missing manifest fails closed before fleet commands run. The identity-only `--version` path deliberately does not read a manifest.
 
 ## Network and source trust
@@ -36,6 +36,12 @@ Before a skill leaves a private source, Skillbox blocks promote leaks:
 - `skillbox promote … --to <shared-id>` and `promote … --to org` refuse private-boundary skills.
 - `promote --to org` only writes a local plugin manifest and **prints** a draft PR command; it never sends, pushes, or publishes.
 
-## Reporting issues
+## Supported versions
 
-If you find a mount, path, network, or private-boundary bug, open an issue on the canonical repository once it is public: <https://github.com/firstbitelabsllc/skillbox>. Do not attach private skill contents in the report.
+Security fixes apply to the latest `1.x` release on `main`.
+
+## Reporting vulnerabilities
+
+If you find a mount, path-traversal, network, or private-boundary security bug, report it privately via GitHub Security Advisories: <https://github.com/firstbitelabsllc/skillbox/security/advisories/new>.
+
+For non-security bugs, open a standard issue at <https://github.com/firstbitelabsllc/skillbox/issues>. Do not attach private skill contents or local paths in public reports.

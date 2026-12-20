@@ -109,6 +109,7 @@ clean, branch-backed production check.
 
 ```sh
 skillbox init --dry-run              # preview detected hosts and starter manifest
+skillbox status --json               # read-only summary of roots, skills, and parity
 skillbox new explain --repo personal # create a skill and link it
 skillbox list                        # show skills and their source
 skillbox doctor --strict --json      # check links and source health
@@ -118,7 +119,7 @@ skillbox update --dry-run            # fetch and preview source changes
 An npm package also uses the name `skillbox`. If the command looks different,
 check `command -v skillbox` and put `~/.local/bin` first on PATH.
 
-[More commands and configuration](docs/reference.md) · [Security boundaries](SECURITY.md)
+[More commands and configuration](docs/reference.md) · [Security boundaries](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 For a bug report, include the command, its output, and the smallest manifest
 that reproduces the problem. [Open an issue](https://github.com/firstbitelabsllc/skillbox/issues).
