@@ -168,6 +168,101 @@ class TestIdentityAndFailClosedCLI(SkillboxTestCase):
             res = self.run_cli(*bad_args, manifest=missing)
             self.assertNotEqual(res.returncode, 0, f"{bad_args} unexpectedly succeeded")
 
+    def test_what_was_typed_is_used_or_refused_before_anything_is_touched(self) -> None:
+        mod = _load_skillbox_module()
+        runtime = self.root / "claude"
+        runtime.mkdir()
+        plain = self.root / "plain"
+        _write_skill(plain, "alpha")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(runtime))}\n\n[sources.plain]\npath = {json.dumps(str(plain))}\n"
+        )
+        before = self.manifest.read_text(encoding="utf-8")
+        (runtime / "alpha").symlink_to(plain / "alpha")
+
+        for args, reason in (
+            (("rm", "alpha", "beta"), "rm does not take: beta"),
+            (("update", "plain"), "update does not take: plain"),
+            (("doctor", "srcub"), "doctor does not take: srcub"),
+            (("doctor", "scrub"), "doctor does not take: scrub"),
+            (("init", str(plain)), f"init does not take: {plain}"),
+            (("init", "--force", str(plain)), f"init does not take: {plain}"),
+            (("sync", "--no-pull", "alpha"), "sync does not take: alpha"),
+            (("source", "rm", "plain", "other"), "source rm does not take: other"),
+            (("scrub", "alpha", "beta"), "scrub does not take: beta"),
+            (("rm",), "rm needs <name>"),
+            (("rm", ""), "empty argument for rm"),
+            (("scrub", ""), "empty argument for scrub"),
+            (("source", "add", "mate"), "source add needs <path>"),
+            (("add", "alpha", "--source", ""), "--source needs a value"),
+            (("add", "alpha", "--source", "a", "--source", "b"), "--source is given twice"),
+            (("audit",), "unknown or incomplete command: 'audit'"),
+        ):
+            with self.subTest(args=args):
+                res = self.run_cli(*args)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(res.stdout, "")
+                self.assertIn(reason, res.stderr)
+                # Refused while reading the command line, not by a later step.
+                with self.assertRaises(SystemExit) as refused:
+                    mod._parse_args(list(args))
+                self.assertIn(reason, str(refused.exception))
+                self.assertEqual(self.manifest.read_text(encoding="utf-8"), before)
+                self.assertTrue((runtime / "alpha").is_symlink())
+        self.assertEqual(list(self.state.iterdir()), [], "a refused command took the lock or wrote state")
+
+        help_res = self.run_cli("source", "--help", manifest=self.root / "missing.toml")
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+
+    def test_options_work_before_or_after_the_name(self) -> None:
+        mod = _load_skillbox_module()
+        for before, after in (
+            (["new", "--repo", "mate", "a"], ["new", "a", "--repo", "mate"]),
+            (["add", "--source", "mate", "a"], ["add", "a", "--source", "mate"]),
+            (["retire", "--source", "mate", "a"], ["retire", "a", "--source", "mate"]),
+            (["promote", "--to", "org", "a"], ["promote", "a", "--to", "org"]),
+            (["scrub", "--json", "--to", "org", "a"], ["scrub", "a", "--to", "org", "--json"]),
+            (["source", "add", "--priority", "5", "a", "/p"], ["source", "add", "a", "/p", "--priority", "5"]),
+        ):
+            self.assertEqual(mod._parse_args(before), mod._parse_args(after))
+
+        plain = self.root / "plain"
+        _write_skill(plain, "alpha")
+        runtime = self.root / "claude"
+        runtime.mkdir()
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(runtime))}\n\n[sources.mate]\npath = {json.dumps(str(plain))}\n"
+        )
+        added = self.run_cli("add", "--source", "mate", "alpha")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertEqual(os.readlink(runtime / "alpha"), str(plain / "alpha"))
+        for args in (("scrub", "--to", "org", "ghost"), ("scrub", "ghost", "--to", "org")):
+            self.assertIn("not found: ghost", self.run_cli(*args).stderr)
+
+    def test_every_command_has_a_handler_and_help_text(self) -> None:
+        mod = _load_skillbox_module()
+        self.assertLessEqual(mod._MUTATING_COMMANDS, mod._COMMANDS.keys())
+        for command, (words, options) in mod._COMMANDS.items():
+            help_lines = [line for line in mod.__doc__.splitlines() if line.startswith(f"  skillbox {command} ")]
+            self.assertTrue(help_lines, command)
+            for token in (*words, *options):
+                self.assertIn(token, " ".join(help_lines), command)
+            if command != "init":  # init runs before the dispatcher
+                self.assertIn(f'command == "{command}"', BIN_PATH.read_text(encoding="utf-8"))
+
+    def test_older_python_gets_a_plain_message(self) -> None:
+        # None in sys.modules makes `import tomllib` fail as it does before Python 3.11.
+        res = subprocess.run(
+            [sys.executable, "-c",
+             "import runpy, sys; sys.modules['tomllib'] = None; "
+             "runpy.run_path(sys.argv[1], run_name='__main__')", str(BIN_PATH)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("skillbox needs Python 3.11 or newer", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
     def test_manifest_validation_fails_closed(self) -> None:
         r = self.root / "r"
         r.mkdir()

@@ -30,7 +30,7 @@ skillbox --version                  print CLI version without reading a manifest
 skillbox --help | <cmd> --help      print usage without reading a manifest or acquiring a lock
 ```
 
-All option validation happens before reading the manifest or acquiring the mutation lock, so typos and unknown flags fail closed with zero side effects.
+Options may come before or after the names. The whole command line is checked before the manifest is read or the mutation lock is taken: an unknown option, an extra word, a missing name or an option given twice is refused with zero side effects.
 
 ## First run
 

@@ -15,7 +15,8 @@ Commands:
   skillbox retire <name> --source ID safely park globally or host-excluded mounts; refuses foreign or replacement mounts
   skillbox promote <name> --to ID    move the skill to another source repo (reversible) and relink
   skillbox promote <name> --to org   emit a plugin manifest + print the DRAFT marketplace PR (never sends)
-  skillbox source add <id> <path>    add a local source repo (e.g. a teammate's clone); `source rm <id>` reverses
+  skillbox source add <id> <path> [--priority N]
+                                     add a local source repo (e.g. a teammate's clone); `source rm <id>` reverses
   skillbox source rm <id>            remove a source block from the manifest (leaves mounts untouched)
   skillbox diff <name>               the skill's uncommitted git diff (if its source repo has a .git)
   skillbox log <name>                the skill's commit history (recent versions of the folder)
@@ -49,12 +50,10 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 try:
-    import tomllib  # Python 3.11+ stdlib
+    import tomllib
 except ModuleNotFoundError:
-    try:
-        import tomli as tomllib  # older Python: `pip install tomli`
-    except ModuleNotFoundError:
-        tomllib = None
+    sys.exit("skillbox needs Python 3.11 or newer; this is Python "
+             + ".".join(map(str, sys.version_info[:3])))
 
 # Single source of truth for the public release identity (`skillbox --version`).
 VERSION = "1.1.1"
@@ -110,20 +109,13 @@ def require_name(name):
     return name
 
 
-def _load_manifest():
-    if tomllib is None:
-        sys.exit("skillbox needs TOML support: use Python 3.11+ (stdlib tomllib) "
-                 "or `pip install tomli` on older Python.")
-    return tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
-
-
 def _toml_string(s):
     return json.dumps(str(s))
 
 
 def load():
     try:
-        m = _load_manifest()
+        m = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
         roots = {k: Path(os.path.expanduser(v)) for k, v in m["roots"].items()}
         sources = []
         for sid, s in m.get("sources", {}).items():
@@ -155,7 +147,7 @@ def load():
         global _EXTERNAL, _PRIVATE_SUFFIXES  # validated snapshot per run; never re-read mid-command
         _EXTERNAL = _parse_external(m.get("external", []))
         _PRIVATE_SUFFIXES = _resolve_private_suffixes(m.get("private_suffixes"))
-    except ((tomllib.TOMLDecodeError if tomllib else ValueError), json.JSONDecodeError) as e:
+    except tomllib.TOMLDecodeError as e:
         sys.exit(f"malformed manifest {MANIFEST}: {e}")
     except KeyError:
         sys.exit(f"manifest {MANIFEST} has no [roots] table; see skills.toml.example")
@@ -1997,66 +1989,47 @@ def cmd_log(sources, name):
             print(f"{c['hash']} {c['date']} {c['subj']}")
 
 
-def _dispatch_command(args, roots, sources):
+def _dispatch_command(command, words, options, roots, sources):
     """Run one already-parsed command against one manifest snapshot."""
-    cmd = args[0]
-
-    def opt(flag):
-        if flag not in args:
-            return None
-        i = args.index(flag) + 1
-        if i >= len(args) or args[i].startswith("--"):
-            sys.exit(f"{flag} needs a value")
-        return args[i]
-
-    if cmd == "list":
+    as_json = "--json" in options
+    dry_run = "--dry-run" in options
+    if command == "list":
         cmd_list(roots, sources)
-    elif cmd == "new" and len(args) >= 2:
-        cmd_new(roots, sources, args[1], opt("--repo"))
-    elif cmd == "add" and len(args) >= 2:
-        cmd_add(roots, sources, args[1], opt("--source"))
-    elif cmd == "rm" and len(args) >= 2:
-        cmd_rm(roots, args[1])
-    elif cmd == "retire" and len(args) >= 2:
-        cmd_retire(roots, sources, args[1], opt("--source"))
-    elif cmd == "promote" and len(args) >= 2:
-        cmd_promote(roots, sources, args[1], opt("--to"))
-    elif cmd == "source" and args[1:2] == ["add"] and len(args) >= 4:
-        p = opt("--priority")
+    elif command == "new":
+        cmd_new(roots, sources, *words, options.get("--repo"))
+    elif command == "add":
+        cmd_add(roots, sources, *words, options.get("--source"))
+    elif command == "rm":
+        cmd_rm(roots, *words)
+    elif command == "retire":
+        cmd_retire(roots, sources, *words, options.get("--source"))
+    elif command == "promote":
+        cmd_promote(roots, sources, *words, options.get("--to"))
+    elif command == "source add":
+        p = options.get("--priority")
         try:
             priority = int(p) if p else None
         except ValueError:
             sys.exit(f"--priority needs an integer, got {p!r}")
-        cmd_source_add(args[2], args[3], priority)
-    elif cmd == "source" and args[1:2] == ["rm"] and len(args) >= 3:
-        cmd_source_rm(args[2])
-    elif cmd == "diff" and len(args) >= 2:
-        cmd_diff(sources, args[1])
-    elif cmd == "log" and len(args) >= 2:
-        cmd_log(sources, args[1])
-    elif cmd == "scrub":
-        scrub_name = args[1] if len(args) >= 2 and not args[1].startswith("--") else None
-        sys.exit(cmd_scrub(sources, scrub_name, opt("--to"), dry_run="--dry-run" in args,
-                           as_json="--json" in args))
-    elif cmd == "doctor" and len(args) >= 2 and args[1] == "scrub":
-        scrub_name = args[2] if len(args) >= 3 and not args[2].startswith("--") else None
-        sys.exit(cmd_scrub(sources, scrub_name, opt("--to"), dry_run="--dry-run" in args,
-                           as_json="--json" in args))
-    elif cmd in ("doctor", "audit"):
-        sys.exit(cmd_doctor(
-            roots,
-            sources,
-            as_json="--json" in args,
-            strict="--strict" in args,
-        ))
-    elif cmd == "status":
-        sys.exit(cmd_status(roots, sources, as_json="--json" in args))
-    elif cmd == "sync":
-        cmd_sync(roots, sources, no_pull="--no-pull" in args)
-    elif cmd == "update":
-        sys.exit(cmd_update(sources, "--dry-run" in args))
+        cmd_source_add(*words, priority)
+    elif command == "source rm":
+        cmd_source_rm(*words)
+    elif command == "diff":
+        cmd_diff(sources, *words)
+    elif command == "log":
+        cmd_log(sources, *words)
+    elif command == "scrub":
+        sys.exit(cmd_scrub(sources, *words, to_id=options.get("--to"), dry_run=dry_run, as_json=as_json))
+    elif command == "doctor":
+        sys.exit(cmd_doctor(roots, sources, as_json=as_json, strict="--strict" in options))
+    elif command == "status":
+        sys.exit(cmd_status(roots, sources, as_json=as_json))
+    elif command == "sync":
+        cmd_sync(roots, sources, no_pull="--no-pull" in options)
+    elif command == "update":
+        sys.exit(cmd_update(sources, dry_run))
     else:
-        sys.exit(f"unknown or incomplete command: {' '.join(args)!r}\n{__doc__}")
+        raise AssertionError(f"{command} is in _COMMANDS but has no handler")
 
 
 _KNOWN_HOSTS = (
@@ -2133,8 +2106,6 @@ def _keep_manifest_copy():
 def cmd_init(dry_run=False, force=False, as_json=False, source=None):
     roots, detected, used_fallback = _detect_hosts()
     if source is not None:
-        if not source.strip():
-            sys.exit("--source needs a non-empty path")
         given = Path(os.path.expanduser(source)).absolute()
         # Same rule as `source add`: a repository root stands for its skills/ folder.
         # Unlike `source add`, an empty or future folder is fine: `new` fills it.
@@ -2233,72 +2204,81 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
 
 
 _MUTATING_COMMANDS = frozenset({
-    "new", "add", "rm", "retire", "promote", "source", "sync", "update",
+    "new", "add", "rm", "retire", "promote", "source add", "source rm", "sync", "update",
 })
 
 _HELP_OPTIONS = frozenset({"--help", "-h"})
 
-# Manual dispatch must still have an explicit option contract.  Validate it
-# before manifest access or mutation-lock acquisition so a typo can never turn
-# a preview/help request into a real pull, relink, or manifest edit.
-_COMMAND_OPTIONS = {
-    ("init",): {"--dry-run": False, "--force": False, "--json": False, "--source": True},
-    ("list",): {},
-    ("new",): {"--repo": True},
-    ("add",): {"--source": True},
-    ("rm",): {},
-    ("retire",): {"--source": True},
-    ("promote",): {"--to": True},
-    ("source", "add"): {"--priority": True},
-    ("source", "rm"): {},
-    ("diff",): {},
-    ("log",): {},
-    ("scrub",): {"--to": True, "--dry-run": False, "--json": False},
-    ("doctor", "scrub"): {
-        "--to": True, "--dry-run": False, "--json": False,
-    },
-    ("doctor",): {"--json": False, "--strict": False},
-    ("audit",): {"--json": False, "--strict": False},
-    ("status",): {"--json": False},
-    ("sync",): {"--no-pull": False},
-    ("update",): {"--dry-run": False},
+# The whole command line contract: the words each command takes ([optional] in
+# brackets), then its options, True when the option takes a value.
+_COMMANDS = {
+    "init": ((), {"--dry-run": False, "--force": False, "--json": False, "--source": True}),
+    "list": ((), {}),
+    "new": (("<name>",), {"--repo": True}),
+    "add": (("<name>",), {"--source": True}),
+    "rm": (("<name>",), {}),
+    "retire": (("<name>",), {"--source": True}),
+    "promote": (("<name>",), {"--to": True}),
+    "source add": (("<id>", "<path>"), {"--priority": True}),
+    "source rm": (("<id>",), {}),
+    "diff": (("<name>",), {}),
+    "log": (("<name>",), {}),
+    "scrub": (("[<name>]",), {"--to": True, "--dry-run": False, "--json": False}),
+    "doctor": ((), {"--json": False, "--strict": False}),
+    "status": ((), {"--json": False}),
+    "sync": ((), {"--no-pull": False}),
+    "update": ((), {"--dry-run": False}),
 }
 
 
-def _command_key(args):
-    if args[0] == "source" and len(args) >= 2:
-        return ("source", args[1])
-    if args[0] == "doctor" and args[1:2] == ["scrub"]:
-        return ("doctor", "scrub")
-    return (args[0],)
+def _parse_args(args):
+    """Read the command line once: (command, words, options), or None for help.
 
-
-def _validate_cli_options(args):
-    """Reject unknown flags before any config, lock, source, or mount access."""
-    command = _command_key(args)
-    allowed = _COMMAND_OPTIONS.get(command)
-    if allowed is None:
+    Runs before any manifest, lock, source or mount access and refuses whatever it
+    does not understand, so a typo can never turn a preview into a real pull,
+    relink or manifest edit, and no part of a request is dropped in silence.
+    """
+    command, rest = args[0], args[1:]
+    if command == "source" and rest:
+        if rest[0] in _HELP_OPTIONS:
+            return None
+        command, rest = f"source {rest[0]}", rest[1:]
+    if command not in _COMMANDS:
         sys.exit(f"unknown or incomplete command: {' '.join(args)!r}\n{__doc__}")
+    expected, allowed = _COMMANDS[command]
 
-    i = 1
-    while i < len(args):
-        token = args[i]
+    def refuse(why):
+        usage = [line for line in __doc__.splitlines() if line.startswith(f"  skillbox {command} ")]
+        sys.exit("\n".join([why, "usage:", *usage]))
+
+    words, options, wants_help = [], {}, False
+    tokens = iter(rest)
+    for token in tokens:
         if token in _HELP_OPTIONS:
-            i += 1
-            continue
-        if token in allowed:
-            if not allowed[token]:
-                i += 1
-                continue
-            value_at = i + 1
-            if (value_at >= len(args) or args[value_at].startswith("--")
-                    or args[value_at] in _HELP_OPTIONS):
-                sys.exit(f"{token} needs a value")
-            i += 2
-            continue
-        if token.startswith("-"):
-            sys.exit(f"unknown option for {' '.join(command)}: {token}")
-        i += 1
+            wants_help = True
+        elif token in allowed and allowed[token]:
+            value = next(tokens, "")
+            if not value.strip() or value.startswith("--") or value in _HELP_OPTIONS:
+                refuse(f"{token} needs a value")
+            if token in options:
+                refuse(f"{token} is given twice")
+            options[token] = value
+        elif token in allowed:
+            options[token] = True
+        elif token.startswith("-"):
+            refuse(f"unknown option for {command}: {token}")
+        else:
+            words.append(token)
+    if wants_help:
+        return None
+    if "" in words:
+        refuse(f"empty argument for {command}")
+    if len(words) > len(expected):
+        refuse(f"{command} does not take: {' '.join(words[len(expected):])}")
+    missing = [word for word in expected[len(words):] if not word.startswith("[")]
+    if missing:
+        refuse(f"{command} needs {' '.join(missing)}")
+    return command, words, options
 
 
 def main():
@@ -2317,31 +2297,31 @@ def main():
             sys.exit(f"unknown option for {args[0]}: {args[1]}")
         print(__doc__)
         return
-    _validate_cli_options(args)
-    if any(arg in _HELP_OPTIONS for arg in args[1:]):
+    parsed = _parse_args(args)
+    if parsed is None:
         print(__doc__)
         return
-    if args[0] == "init":
-        src_val = args[args.index("--source") + 1] if "--source" in args else None
+    command, words, options = parsed
+    if command == "init":
         sys.exit(cmd_init(
-            dry_run="--dry-run" in args,
-            force="--force" in args,
-            as_json="--json" in args,
-            source=src_val,
+            dry_run="--dry-run" in options,
+            force="--force" in options,
+            as_json="--json" in options,
+            source=options.get("--source"),
         ))
     if not MANIFEST.exists():
         sys.exit(f"no manifest at {MANIFEST}\n"
                  "create it:  skillbox init\n"
                  f"or copy:    mkdir -p {MANIFEST.parent} && cp skills.toml.example {MANIFEST}\n"
                  "then edit the [sources.*] paths to point at your skill repos.")
-    if args[0] in _MUTATING_COMMANDS:
+    if command in _MUTATING_COMMANDS:
         # Acquire first, then take a fresh snapshot. Otherwise a command that
         # waited behind `retire` could act on the manifest it read beforehand.
         with mutation_lock():
             roots, sources = load()
-            return _dispatch_command(args, roots, sources)
+            return _dispatch_command(command, words, options, roots, sources)
     roots, sources = load()
-    return _dispatch_command(args, roots, sources)
+    return _dispatch_command(command, words, options, roots, sources)
 
 
 if __name__ == "__main__":
