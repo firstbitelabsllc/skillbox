@@ -188,12 +188,12 @@ priority = 2
 | `skillbox update [--dry-run]` | Network | Fast-forward Git sources, or fetch and diff incoming commits with `--dry-run` |
 | `skillbox new <name> [--repo ID]` | Mutating | Scaffold a new `SKILL.md` in a source repo and mount it across target hosts |
 | `skillbox add <name> [--source ID]` | Mutating | Symlink a single skill from a configured source |
-| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source |
+| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source; `sync` links it again unless its source excludes it |
 | `skillbox retire <name> --source ID` | Mutating | Atomically park excluded mounts in an out-of-root recovery journal |
 | `skillbox promote <name> --to ID\|org` | Mutating | Move a skill between source repos (reversible) or emit a draft org plugin PR |
 | `skillbox scrub [<name>] [--to ID] [--dry-run] [--json]` | Read-only | Block private-boundary skills from leaking on `promote` |
-| `skillbox source add\|rm ...` | Mutating | Register or remove a local source repository in the manifest |
-| `skillbox diff\|log <name>` | Read-only | Inspect a skill folder's uncommitted Git diff or commit history |
+| `skillbox source add\|rm ...` | Mutating | Register or remove a local source repository in the manifest; the next `sync` links every skill in an added one |
+| `skillbox diff\|log <name>` | Read-only | Inspect a skill folder's uncommitted Git diff (new files included) or commit history |
 
 Read [docs/reference.md](docs/reference.md) for full semantics, environment variables, and uninstall steps.
 

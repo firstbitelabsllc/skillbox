@@ -11,14 +11,16 @@ Commands:
   skillbox list                      installed skills with their resolved source
   skillbox new <name> [--repo ID]    scaffold a new skill (default: your own repo) and link it everywhere
   skillbox add <name> [--source ID]  symlink an existing source skill into every runtime root
-  skillbox rm <name>                 unlink named runtime-slot symlinks (source folder untouched)
+  skillbox rm <name>                 unlink it from every runtime (source folder untouched); the next
+                                     sync links it again unless its source excludes it
   skillbox retire <name> --source ID safely park globally or host-excluded mounts; refuses foreign or replacement mounts
   skillbox promote <name> --to ID    move the skill to another source repo (reversible) and relink
   skillbox promote <name> --to org   emit a plugin manifest + print the DRAFT marketplace PR (never sends)
   skillbox source add <id> <path> [--priority N]
-                                     add a local source repo (e.g. a teammate's clone); `source rm <id>` reverses
+                                     add a local source repo (e.g. a teammate's clone); the next sync
+                                     links its skills; `source rm <id>` reverses
   skillbox source rm <id>            remove a source block from the manifest (leaves mounts untouched)
-  skillbox diff <name>               the skill's uncommitted git diff (if its source repo has a .git)
+  skillbox diff <name>               the skill's uncommitted git diff, new files included
   skillbox log <name>                the skill's commit history (recent versions of the folder)
   skillbox doctor [--json] [--strict] drift/parity + source health; strict refuses informational conflicts
   skillbox scrub [<name>] [--to ID] [--dry-run] [--json]
@@ -540,11 +542,11 @@ def source_roots(roots, src):
 
 def checked_source_roots(roots, src, name):
     targets = source_roots(roots, src)
-    unexpected = [f"{host}/{name}" for host, root in roots.items()
+    unexpected = [f"{root / name} ({host})" for host, root in roots.items()
                   if host not in targets and (root / name).is_symlink()]
     if unexpected:
-        sys.exit(f"cannot mount '{name}' from {src['id']}: unexpected non-target "
-                 f"runtime slot(s): {', '.join(unexpected)}; inspect and remove explicitly")
+        sys.exit(f"cannot mount '{name}' from {src['id']}: a link already sits where that source's "
+                 f"hosts setting does not allow one: {', '.join(unexpected)}; inspect and remove explicitly")
     return targets
 
 
@@ -1129,7 +1131,7 @@ def cmd_add(roots, sources, skill, prefer=None):
         print(f"{skill}: already mounted everywhere in its source's target hosts")
 
 
-def cmd_rm(roots, skill):
+def cmd_rm(roots, sources, skill):
     skill = require_name(skill)
     n = 0
     for rname, root in roots.items():
@@ -1143,6 +1145,10 @@ def cmd_rm(roots, skill):
                 print(f"kept {rname}/{skill}: entry changed during removal; preserved at {preserved}")
     if not n:
         print(f"{skill}: no symlinks found in configured runtime slots")
+    providers = [f"[sources.{s['id']}]" for s in sources if skill in source_skills(s)]
+    if providers and skill not in external_names():
+        print(f"the next `skillbox sync` links {skill} again. To keep it out, add it to exclude "
+              f"under {' and '.join(providers)} in {MANIFEST}")
 
 
 def cmd_retire(roots, sources, skill, source_id):
@@ -1419,9 +1425,22 @@ def cmd_retire(roots, sources, skill, source_id):
           f"outside runtime roots: {archives}")
 
 
+def _git_reason(result, fallback):
+    """The line of a failed Git command that says why, not its closing advice."""
+    lines = (result.stderr or result.stdout).strip().splitlines()
+    return next((line for line in lines if line.startswith(("fatal:", "error:"))),
+                lines[-1] if lines else fallback)
+
+
 def cmd_update(sources, dry):
+    """Pull or preview every Git source. Returns one "folder: reason" per failure."""
     seen_roots = set()
-    failures = 0
+    failures = []
+
+    def failed(src, root, why):
+        print(f"{src['id']}: update failed: {why}")
+        failures.append(f"{root}: {why}")
+
     for src in sources:
         root = git_root(src["path"])
         if not root:
@@ -1446,9 +1465,7 @@ def cmd_update(sources, dry):
                 text=True,
             )
             if fetched.returncode != 0:
-                out = (fetched.stderr or fetched.stdout).strip()
-                print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'git fetch failed'}")
-                failures += 1
+                failed(src, root, _git_reason(fetched, "git fetch failed"))
                 continue
             name = upstream.stdout.strip()
             counts = subprocess.run(["git", "-C", str(root), "rev-list", "--left-right", "--count", "HEAD...@{u}"],
@@ -1456,15 +1473,11 @@ def cmd_update(sources, dry):
             r = subprocess.run(["git", "-C", str(root), "diff", "--stat", "HEAD...@{u}"],
                                capture_output=True, text=True)
             if counts.returncode != 0 or r.returncode != 0 or len(counts.stdout.split()) != 2:
-                out = (r.stderr or counts.stderr).strip()
-                print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'upstream comparison failed'}")
-                failures += 1
+                failed(src, root, _git_reason(r if r.returncode else counts, "upstream comparison failed"))
                 continue
             ahead, behind = (int(value) for value in counts.stdout.split())
             if ahead and behind:
-                print(f"{src['id']}: update failed: {ahead} commit(s) ahead and {behind} behind {name}; "
-                      "cannot fast-forward")
-                failures += 1
+                failed(src, root, f"{ahead} commit(s) ahead and {behind} behind {name}; cannot fast-forward")
             elif behind:
                 print(f"{src['id']}: {behind} commit(s) behind {name}\n{r.stdout.rstrip()}")
             elif ahead:
@@ -1474,36 +1487,33 @@ def cmd_update(sources, dry):
         else:
             r = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"],
                                capture_output=True, text=True)
-            out = (r.stdout or r.stderr).strip()
             if r.returncode != 0:
-                print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'git pull failed'}")
-                failures += 1
+                failed(src, root, _git_reason(r, "git pull failed"))
             else:
+                out = (r.stdout or r.stderr).strip()
                 print(f"{src['id']}: {out.splitlines()[-1] if out else 'ok'}")
-    return 1 if failures else 0
+    return failures
 
 
 def cmd_sync(roots, sources, no_pull=False):
-    if not no_pull and cmd_update(sources, dry=False):
-        sys.exit("sync refused: one or more source updates failed")
+    def refuse(why, lines):
+        sys.exit("\n  ".join([f"sync refused, no link was changed: {why}", *lines]))
 
-    def unsafe_source_health():
-        return [
-            (kind, where) for kind, where, _detail in source_git_problems(sources)
-            if kind != "SOURCE-NOT-GIT"
-        ]
+    failures = [] if no_pull else cmd_update(sources, dry=False)
+    if failures:
+        refuse("a source could not be updated", failures)
 
-    source_problems = unsafe_source_health()
-    if source_problems:
-        summary = ", ".join(f"{kind} {where}" for kind, where in source_problems)
-        sys.exit(f"sync refused: source health: {summary}")
+    def check_source_health(why):
+        problems = [f"{kind} {where}: {detail}" for kind, where, detail in source_git_problems(sources)
+                    if kind != "SOURCE-NOT-GIT"]
+        if problems:
+            refuse(why, problems)
+
+    check_source_health("a source is not ready")
     plan, _ = resolve_plan(sources)
     targets = {name: checked_source_roots(roots, src, name)
                for name, (src, _) in plan.items()}
-    source_problems = unsafe_source_health()
-    if source_problems:
-        summary = ", ".join(f"{kind} {where}" for kind, where in source_problems)
-        sys.exit(f"sync refused: source health changed: {summary}")
+    check_source_health("a source changed while planning")
     recovered, recovery_problems = migrate_legacy_recovery_journals(roots)
     if recovery_problems:
         sys.exit("sync refused: legacy recovery journal(s) remain under active runtime root(s): "
@@ -1601,7 +1611,7 @@ def source_git_problems(sources):
     for src in sources:
         path = src["path"]
         if not path.exists():
-            problems.append(("SOURCE-MISSING", src["id"], str(path)))
+            problems.append(("SOURCE-MISSING", src["id"], f"{path} does not exist"))
             continue
         root = git_root(path)
         if not root:
@@ -1887,8 +1897,8 @@ def _resolve_source_path(path):
 
 def cmd_source_add(name, path, priority=None):
     """Add a local source repo to the manifest (e.g. a teammate's clone). Born
-    LOWEST precedence so it can never shadow your own skills; its skills are NOT
-    auto-mounted, showing as available to install. Reversible via source rm."""
+    LOWEST precedence so it can never shadow your own skills. The next sync links
+    everything in it that no other source provides. Reversible via source rm."""
     require_name(name)
     _, sources = load()
     if any(s["id"] == name for s in sources):
@@ -1903,7 +1913,10 @@ def cmd_source_add(name, path, priority=None):
         f.write(f'\n[sources.{name}]\npath = {_toml_string(resolved)}\npriority = {priority}\n')
     n = len(source_skills({"path": resolved, "single_skill": None}))
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
-    print(f"its skills are available to install, not auto-mounted. reverse: skillbox source rm {name}")
+    print("nothing is linked yet: the next `skillbox sync` links every skill in it, except names that "
+          "another source or installer already owns")
+    print(f"to leave some out, first add exclude = [\"skill-name\"] under [sources.{name}] in {MANIFEST}")
+    print(f"reverse: skillbox source rm {name}")
 
 
 def cmd_source_rm(name):
@@ -1926,7 +1939,7 @@ def cmd_source_rm(name):
     del lines[start:end]
     MANIFEST.write_text("".join(lines), encoding="utf-8")
     print(f"removed source '{name}' from {MANIFEST}")
-    print("skills it provided stay symlinked until you run `skillbox doctor`/`rm`.")
+    print("its skills stay linked until you run `skillbox rm <name>`; doctor lists them as UNMANAGED.")
 
 
 # ── git view (read-only: per-skill uncommitted diff + version history) ───────
@@ -1943,17 +1956,25 @@ def _skill_git(path):
 
 
 def gitinfo(path, n=25):
-    """Read-only git view of a skill folder: uncommitted diff vs HEAD + recent
-    history touching the folder. Returns {git, diff, clean, log:[{hash,date,subj}],
-    repo}. NEVER writes (only `git diff` / `git log`)."""
+    """Read-only git view of a skill folder: uncommitted diff vs HEAD (new files
+    included) + recent history touching the folder. Returns {git, diff, clean,
+    log:[{hash,date,subj}], repo}. NEVER writes, not even the Git index."""
     root, rel = _skill_git(path)
     if not root:
         return {"git": False, "diff": "", "clean": True, "log": [], "repo": ""}
 
     def g(*a):
-        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True).stdout
+        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, errors="replace").stdout
 
-    diff = g("diff", "HEAD", "--", rel).rstrip()
+    # Before the first commit there is no HEAD: compare with Git's empty tree instead.
+    base = (g("rev-parse", "--verify", "--quiet", "HEAD")
+            or g("hash-object", "-t", "tree", os.devnull)).strip()
+    diff = g("diff", base, "--", rel)
+    # `git diff` leaves out files that were never added, which is all of a new skill.
+    for new_file in g("ls-files", "--others", "--exclude-standard", "-z", "--", rel).split("\0"):
+        if new_file:
+            diff += g("diff", "--no-index", "--", os.devnull, new_file)
+    diff = diff.rstrip()
     log = []
     for line in g("log", f"-{n}", "--format=%h%x09%ad%x09%s", "--date=short", "--", rel).splitlines():
         parts = line.split("\t", 2)
@@ -2000,7 +2021,7 @@ def _dispatch_command(command, words, options, roots, sources):
     elif command == "add":
         cmd_add(roots, sources, *words, options.get("--source"))
     elif command == "rm":
-        cmd_rm(roots, *words)
+        cmd_rm(roots, sources, *words)
     elif command == "retire":
         cmd_retire(roots, sources, *words, options.get("--source"))
     elif command == "promote":
@@ -2027,7 +2048,7 @@ def _dispatch_command(command, words, options, roots, sources):
     elif command == "sync":
         cmd_sync(roots, sources, no_pull="--no-pull" in options)
     elif command == "update":
-        sys.exit(cmd_update(sources, dry_run))
+        sys.exit(1 if cmd_update(sources, dry_run) else 0)
     else:
         raise AssertionError(f"{command} is in _COMMANDS but has no handler")
 

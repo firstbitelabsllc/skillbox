@@ -11,6 +11,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -431,6 +432,102 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         after = self.manifest.read_text(encoding="utf-8")
         self.assertNotIn("[sources.coworker]", after)
         self.assertIn("# trailing user comment", after)
+
+
+class TestMessagesSayWhatHappens(SkillboxTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.runtime = self.root / "roots" / "claude"
+        self.runtime.mkdir(parents=True)
+        self.repo = self.root / "repo"
+        _write_skill(self.repo / "skills", "alpha")
+        _init_git_repo_with_upstream(self.repo, self.root / "remotes" / "repo.git")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(self.runtime))}\n\n"
+            f"[sources.personal]\npath = {json.dumps(str(self.repo / 'skills'))}\npriority = 1\n"
+        )
+
+    def test_source_add_says_the_next_sync_links_everything(self) -> None:
+        mate = self.root / "mate"
+        _write_skill(mate, "matea")
+        _write_skill(mate, "mateb")
+        added = self.run_cli("source", "add", "mate", str(mate))
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertIn("the next `skillbox sync` links every skill in it", added.stdout)
+        self.assertIn('exclude = ["skill-name"] under [sources.mate]', added.stdout)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        self.assertEqual({link.name for link in self.runtime.iterdir()}, {"alpha", "matea", "mateb"})
+
+    def test_rm_says_sync_brings_the_skill_back_unless_excluded(self) -> None:
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        removed = self.run_cli("rm", "alpha")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertIn("the next `skillbox sync` links alpha again", removed.stdout)
+        self.assertIn("[sources.personal]", removed.stdout)
+        self.run_cli("sync", "--no-pull")
+        self.assertTrue((self.runtime / "alpha").is_symlink())
+
+        # Following the advice works, and then there is nothing left to warn about.
+        with self.manifest.open("a", encoding="utf-8") as f:
+            f.write('exclude = ["alpha"]\n')
+        self.assertNotIn("links alpha again", self.run_cli("rm", "alpha").stdout)
+        self.run_cli("sync", "--no-pull")
+        self.assertFalse((self.runtime / "alpha").is_symlink())
+
+    def test_diff_shows_a_brand_new_skill_without_touching_the_index(self) -> None:
+        made = self.run_cli("new", "fresh")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        (self.repo / "skills" / "fresh" / "notes with space.txt").write_text("caf\u00e9 note\n", encoding="utf-8")
+        index = self.repo / ".git" / "index"
+        before = index.read_bytes()
+        diff = self.run_cli("diff", "fresh")
+        self.assertEqual(diff.returncode, 0, diff.stderr)
+        self.assertIn("+name: fresh", diff.stdout)
+        self.assertIn("+caf\u00e9 note", diff.stdout)
+        self.assertNotIn("no uncommitted changes", diff.stdout)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertIn("no uncommitted changes", self.run_cli("diff", "alpha").stdout)
+
+        # A repository with no commit yet: staged and unstaged files both count.
+        unborn = self.root / "unborn"
+        _write_skill(unborn / "skills", "first")
+        _git(unborn, "init", "-q", "-b", "main")
+        _git(unborn, "add", "-A")
+        self.assertEqual(self.run_cli("source", "add", "unborn", str(unborn)).returncode, 0)
+        self.assertIn("+name: first", self.run_cli("diff", "first").stdout)
+
+    def test_refused_sync_names_the_folder_and_the_reason(self) -> None:
+        note = self.repo / "note.txt"
+        note.write_text("half done\n", encoding="utf-8")
+        dirty = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(dirty.returncode, 0)
+        self.assertIn(f"SOURCE-DIRTY personal: {self.repo} has uncommitted source changes", dirty.stderr)
+        note.unlink()
+
+        shutil.rmtree(self.root / "remotes" / "repo.git")
+        offline = self.run_cli("sync")
+        self.assertNotEqual(offline.returncode, 0)
+        self.assertIn("a source could not be updated", offline.stderr)
+        self.assertIn(f"{self.repo}: fatal: ", offline.stderr)
+
+        gone = self.root / "gone"
+        with self.manifest.open("a", encoding="utf-8") as f:
+            f.write(f"\n[sources.gone]\npath = {json.dumps(str(gone))}\npriority = 2\n")
+        missing = self.run_cli("sync", "--no-pull")
+        self.assertIn(f"SOURCE-MISSING gone: {gone} does not exist", missing.stderr)
+
+        second = self.root / "roots" / "cursor"
+        second.mkdir()
+        (second / "alpha").symlink_to(self.repo / "skills" / "alpha")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(self.runtime))}\ncursor = {json.dumps(str(second))}\n\n"
+            f"[sources.personal]\npath = {json.dumps(str(self.repo / 'skills'))}\nhosts = ['claude']\n"
+        )
+        off_host = self.run_cli("sync", "--no-pull")
+        self.assertIn(f"{second / 'alpha'} (cursor)", off_host.stderr)
+        self.assertEqual(list(self.runtime.iterdir()), [])
 
 
 class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):

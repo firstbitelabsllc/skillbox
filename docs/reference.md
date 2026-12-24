@@ -12,16 +12,18 @@ skillbox status [--json]            read-only summary of roots, sources, skill c
 skillbox list                       installed skills and the source repo each link resolves from
 skillbox new <name> [--repo ID]     scaffold a new skill and link it into target runtimes
 skillbox add <name> [--source ID]   link an existing source skill into target runtimes
-skillbox rm <name>                  unlink symlinks in named runtime slots; leave the source untouched
+skillbox rm <name>                  unlink symlinks in named runtime slots; leave the source untouched;
+                                    the next sync links the skill again unless its source excludes it
 skillbox retire <name> --source ID  atomically park globally or host-excluded mounts outside runtime roots
 skillbox promote <name> --to ID     move a skill to another source repo and relink (reversible)
 skillbox promote <name> --to org    emit a plugin manifest and print a DRAFT PR command (never sends)
 skillbox scrub [<name>] [--to ID] [--dry-run] [--json]
                                     audit private-boundary skills that would leak on promote
 skillbox source add <id> <path> [--priority N]
-                                    register a local source repo (lowest precedence by default)
+                                    register a local source repo (lowest precedence by default);
+                                    the next sync links every skill in it
 skillbox source rm <id>             remove a source block from the manifest (preserves mounts and comments)
-skillbox diff <name>                show uncommitted Git diff for the skill folder
+skillbox diff <name>                show uncommitted Git diff for the skill folder, new files included
 skillbox log <name>                 show recent Git commit history for the skill folder
 skillbox doctor [--json] [--strict] check mount parity and Git source health; strict refuses warnings too
 skillbox sync [--no-pull]           pull Git sources unless --no-pull, preflight health, relink, and prune
@@ -45,6 +47,7 @@ A skill's sharing tier is simply **which source repository holds the folder**, s
 
 - **First-wins overlay:** Sources are ordered by ascending `priority` (lower number wins name collisions). A lower-priority source still contributes every skill name not defined by a higher-priority source.
 - **Explicit creation and promotion:** `new` writes into `$SKILLBOX_DEFAULT_SOURCE` (default `personal`). `promote <name> --to <id>` is the single deliberate sharing command; it moves the folder between repos, relinks every target runtime, and prints the exact reverse command. It never auto-commits either Git repository.
+- **What `sync` links:** every skill in every source, minus `exclude`, `external` and names a higher-priority source already provides. `add` links one skill right away. `rm` lasts until the next `sync`; to keep a skill out, list it in `exclude`.
 - **Single-skill sources:** Set `single_skill = "<name>"` on a source whose repository root directly contains `SKILL.md`.
 
 ## Host scoping and native plugin coexistence
@@ -58,7 +61,7 @@ A skill's sharing tier is simply **which source repository holds the folder**, s
 
 `update` and the default `sync` run `git pull --ff-only` against each distinct Git checkout. `update --dry-run` runs `git fetch` to preview incoming commits and changed files without modifying the working tree. Use `sync --no-pull` for a local-only relink and prune pass.
 
-Before `sync` migrates recovery journals, relinks, or prunes, it checks every declared Git source and re-checks after computing the mount plan. Plain non-Git folders remain usable for local experiments; `doctor --strict` flags them as `SOURCE-NOT-GIT`.
+Before `sync` migrates recovery journals, relinks, or prunes, it checks every declared Git source and re-checks after computing the mount plan. A refusal names each folder and what is wrong with it. Plain non-Git folders remain usable for local experiments; `doctor --strict` flags them as `SOURCE-NOT-GIT`.
 
 | Diagnostic kind | Default `doctor` | `doctor --strict` | Meaning |
 | --- | --- | --- | --- |
