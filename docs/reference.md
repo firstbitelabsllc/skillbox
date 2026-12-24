@@ -38,7 +38,7 @@ Options may come before or after the names. The whole command line is checked be
 
 - **Folders:** `init` creates every skills folder it writes into `[roots]` (for example `~/.claude/skills` when only `~/.claude` exists). `init --dry-run` prints the manifest and lists those folders as comments, and changes nothing.
 - **Source:** `--source` takes a folder of skills or a repository root that contains `skills/`. An empty folder is accepted, and `init` says that it found no skills there.
-- **Existing manifest:** `init` refuses to replace one. `init --force` first copies it to `$SKILLBOX_STATE_DIR` as `skills.toml.bak1`, `skills.toml.bak2` and so on. A manifest that is a symlink stays a symlink, and the file it points to gets the new text.
+- **Existing manifest:** `init` refuses to replace one. `init --force` first copies it to `$SKILLBOX_STATE_DIR` as `skills.toml.bak1`, `skills.toml.bak2` and so on, readable only by you. A manifest that is a symlink stays a symlink, and the file it points to gets the new text.
 - **Afterwards:** `sync` creates no folders. It names every configured skills folder that is missing and every slot where a real file or folder is in the way.
 
 ## Source precedence and sharing model
@@ -74,7 +74,7 @@ Before `sync` migrates recovery journals, relinks, or prunes, it checks every de
 | `LEGACY-RECOVERY` | Blocking | Blocking | Legacy in-root recovery directory remains; run `skillbox sync --no-pull` |
 | `UNMANAGED` | Informational | Blocking | Symlink in a runtime root is not owned by any source or `external` |
 | `SHADOWED` | Informational | Blocking | Multiple sources define the same skill name |
-| `PATH-SHADOW` | Informational | Blocking | Typing `skillbox` starts a different program, because that one comes first on `PATH` |
+| `PATH-SHADOW` | Informational | Blocking | Typing `skillbox` starts a different program, because that one comes first on `PATH`. A wrapper script that starts Skillbox, such as a pyenv shim, is reported too |
 | `SOURCE-MISSING` | Informational | Blocking | Configured source path does not exist |
 | `SOURCE-NOT-GIT` | Informational | Blocking | Source path is not inside a Git clone |
 | `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |

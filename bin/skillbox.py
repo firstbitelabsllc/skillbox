@@ -1173,7 +1173,7 @@ def cmd_rm(roots, sources, skill):
                 print(f"kept {rname}/{skill}: entry changed during removal; preserved at {preserved}")
     if not n:
         print(f"{skill}: no symlinks found in configured runtime slots")
-    providers = [f"[sources.{s['id']}]" for s in sources if skill in source_skills(s)]
+    providers = [f"[sources.{_toml_key(s['id'])}]" for s in sources if skill in source_skills(s)]
     if providers and skill not in external_names():
         print(f"the next `skillbox sync` links {skill} again. To keep it out, add it to exclude "
               f"under {' and '.join(providers)} in {MANIFEST}")
@@ -2156,12 +2156,13 @@ def _init_refusal(force):
 
 
 def _keep_manifest_copy():
-    """Copy the current manifest into the state folder, never over an older copy."""
+    """Copy the current manifest into the state folder, never over an older copy.
+    Only the owner can read the copy, like the manifest `_atomic_write_text` makes."""
     old = MANIFEST.read_bytes()
     for n in itertools.count(1):
         copy = CONFIG_DIR / f"{MANIFEST.name}.bak{n}"
         try:
-            with open(copy, "xb") as f:
+            with open(copy, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
                 f.write(old)
             return copy
         except FileExistsError:

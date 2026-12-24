@@ -18,6 +18,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -379,6 +380,16 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         self.assertTrue((personal_repo / "skills" / "promotable").is_dir())
         self.assertEqual(os.readlink(r_claude / "promotable"), str(personal_repo / "skills" / "promotable"))
 
+        # A slot taken by a real folder is named and left alone; the other slot is still relinked.
+        (r_claude / "promotable").unlink()
+        (r_claude / "promotable").mkdir()
+        partly = self.run_cli("promote", "promotable", "--to", "team")
+        self.assertEqual(partly.returncode, 0, partly.stderr)
+        self.assertIn(f"skip claude/promotable: {r_claude / 'promotable'} is a real file or folder", partly.stdout)
+        self.assertFalse((r_claude / "promotable").is_symlink())
+        self.assertEqual(os.readlink(r_codex / "promotable"), str(team_repo / "skills" / "promotable"))
+        self.assertEqual(self.run_cli("promote", "promotable", "--to", "personal").returncode, 0)
+
         # promote --to org requires SKILLBOX_ORG_REPO, blocks private skills, and writes idempotent plugin.json
         no_org = self.run_cli("promote", "promotable", "--to", "org")
         self.assertNotEqual(no_org.returncode, 0)
@@ -547,6 +558,19 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
         self.assertNotIn("links alpha again", self.run_cli("rm", "alpha").stdout)
         self.run_cli("sync", "--no-pull")
         self.assertFalse((self.runtime / "alpha").is_symlink())
+
+        # The same for a source name with a dot: the hint must name the table the manifest really has.
+        mate = self.root / "mate"
+        _write_skill(mate, "one")
+        self.assertEqual(self.run_cli("source", "add", "my.team", str(mate)).returncode, 0)
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        table = self.run_cli("rm", "one").stdout.partition("to exclude under ")[2].partition(" in ")[0]
+        lines = self.manifest.read_text(encoding="utf-8").splitlines()
+        self.assertIn(table, lines)
+        lines.insert(lines.index(table) + 1, 'exclude = ["one"]')
+        self.write_manifest("\n".join(lines) + "\n")
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        self.assertFalse((self.runtime / "one").is_symlink())
 
     def test_diff_shows_a_brand_new_skill_without_touching_the_index(self) -> None:
         made = self.run_cli("new", "fresh")
@@ -850,18 +874,37 @@ class TestFirstRun(SkillboxTestCase):
         self.assertFalse(self.manifest.exists())
         self.assertEqual(blocker.read_text(encoding="utf-8"), "a file, not a folder\n")
 
+    def test_init_keeps_a_manifest_that_appears_while_it_waits_for_the_lock(self) -> None:
+        mod = _load_skillbox_module()
+
+        @contextmanager
+        def someone_else_was_first():
+            self.write_manifest("# theirs\n")
+            yield
+
+        with mock.patch.object(mod, "MANIFEST", self.manifest), \
+                mock.patch.object(mod, "CONFIG_DIR", self.state), \
+                mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(mod, "mutation_lock", someone_else_was_first), \
+                self.assertRaisesRegex(SystemExit, "already exists"):
+            mod.cmd_init()
+        self.assertEqual(self.manifest.read_text(encoding="utf-8"), "# theirs\n")
+
     def test_init_force_keeps_the_old_manifest_and_a_linked_manifest_stays_linked(self) -> None:
         tracked = self.root / "dotfiles" / "skills.toml"
         tracked.parent.mkdir()
         tracked.write_text("# mine, first\n", encoding="utf-8")
         self.manifest.symlink_to(tracked)
 
+        self.addCleanup(os.umask, os.umask(0o022))  # the usual one: new files are readable by everyone
         first = self.run_cli("init", "--force")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(os.readlink(self.manifest), str(tracked))
         self.assertIn("[roots]", tracked.read_text(encoding="utf-8"))
         self.assertEqual((self.state / "skills.toml.bak1").read_text(encoding="utf-8"), "# mine, first\n")
         self.assertIn(str(self.state / "skills.toml.bak1"), first.stdout)
+        # The copy is as private as the manifest that `init` writes.
+        self.assertEqual((self.state / "skills.toml.bak1").stat().st_mode & 0o777, 0o600)
         self.assertEqual([p.name for p in tracked.parent.iterdir()], ["skills.toml"])
 
         # A write cut off halfway leaves the file the link names whole, and no scraps beside it.
