@@ -442,6 +442,66 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         self.assertNotIn("[sources.coworker]", after)
         self.assertIn("# trailing user comment", after)
 
+    def test_dotted_source_names_inline_comments_and_hidden_skill_dirs(self) -> None:
+        _, _, team_repo, _ = self._setup_two_repos()
+
+        # Dotted source name must be TOML-quoted so load/sync/list/source rm round-trip cleanly
+        dotted_repo = self.root / "dotted-repo"
+        _write_skill(dotted_repo / "skills", "dotted-skill")
+        _write_skill(dotted_repo / "skills", ".hidden-draft")
+        _init_git_repo_with_upstream(dotted_repo, self.root / "remotes" / "dotted.git")
+
+        add_res = self.run_cli("source", "add", "my.team", str(dotted_repo))
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        manifest_text = self.manifest.read_text(encoding="utf-8")
+        self.assertIn('[sources."my.team"]', manifest_text)
+
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        list_res = self.run_cli("list")
+        self.assertEqual(list_res.returncode, 0, list_res.stderr)
+        self.assertIn("dotted-skill", list_res.stdout)
+        self.assertIn("my.team", list_res.stdout)
+        self.assertNotIn(".hidden-draft", list_res.stdout)
+        self.assertFalse((self.root / "roots" / "claude" / ".hidden-draft").exists())
+
+        # source rm handles both quoted headers and inline trailing comments
+        self.manifest.write_text(
+            manifest_text.replace('[sources."my.team"]', '[sources."my.team"]  # inline comment'),
+            encoding="utf-8",
+        )
+        rm_res = self.run_cli("source", "rm", "my.team")
+        self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
+        self.assertNotIn('[sources."my.team"]', self.manifest.read_text(encoding="utf-8"))
+
+        # diff and log reject invalid traversal names via require_name
+        for verb in ("diff", "log"):
+            bad = self.run_cli(verb, "../escape")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("invalid skill name", bad.stderr)
+
+        # Dangling symlinks in target skill dir or manifest path fail closed cleanly
+        dangling_new = team_repo / "skills" / "dangling-new"
+        dangling_new.symlink_to(self.root / "no-such-target")
+        new_res = self.run_cli("new", "dangling-new", "--repo", "team")
+        self.assertNotEqual(new_res.returncode, 0)
+        self.assertIn("already exists", new_res.stderr)
+        self.assertNotIn("Traceback", new_res.stderr)
+
+        dangling_dest = team_repo / "skills" / "promotable"
+        dangling_dest.symlink_to(self.root / "no-such-promo")
+        promo_res = self.run_cli("promote", "promotable", "--to", "team")
+        self.assertNotEqual(promo_res.returncode, 0)
+        self.assertIn("already exists", promo_res.stderr)
+        self.assertNotIn("Traceback", promo_res.stderr)
+
+        dangling_manifest = self.root / "dangling-skills.toml"
+        dangling_manifest.symlink_to(self.root / "no-such-manifest.toml")
+        init_res = self.run_cli("init", manifest=dangling_manifest)
+        self.assertNotEqual(init_res.returncode, 0)
+        self.assertIn("already exists", init_res.stderr)
+        self.assertNotIn("Traceback", init_res.stderr)
+
 
 class TestMessagesSayWhatHappens(SkillboxTestCase):
     def setUp(self) -> None:
