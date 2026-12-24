@@ -529,6 +529,9 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
         self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
         self.assertEqual({link.name for link in self.runtime.iterdir()}, {"alpha", "matea", "mateb"})
 
+        dotted = self.run_cli("source", "add", "my.team", str(mate))
+        self.assertIn('exclude = ["skill-name"] under [sources."my.team"]', dotted.stdout)
+
     def test_rm_says_sync_brings_the_skill_back_unless_excluded(self) -> None:
         self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
         removed = self.run_cli("rm", "alpha")
@@ -861,6 +864,20 @@ class TestFirstRun(SkillboxTestCase):
         self.assertIn(str(self.state / "skills.toml.bak1"), first.stdout)
         self.assertEqual([p.name for p in tracked.parent.iterdir()], ["skills.toml"])
 
+        # A write cut off halfway leaves the file the link names whole, and no scraps beside it.
+        whole = tracked.read_text(encoding="utf-8")
+        mod = _load_skillbox_module()
+        with mock.patch.object(mod, "MANIFEST", self.manifest), \
+                mock.patch.object(mod, "CONFIG_DIR", self.state), \
+                mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(mod.os, "fsync", side_effect=OSError(28, "No space left on device")), \
+                self.assertRaisesRegex(SystemExit, "No space left on device; it was not changed"):
+            mod.cmd_init(force=True)
+        self.assertEqual(tracked.read_text(encoding="utf-8"), whole)
+        self.assertEqual([p.name for p in tracked.parent.iterdir()], ["skills.toml"])
+        self.assertTrue(self.manifest.is_symlink())
+        (self.state / "skills.toml.bak2").unlink()
+
         tracked.write_text("# mine, second\n", encoding="utf-8")
         self.assertEqual(self.run_cli("init", "--force").returncode, 0)
         self.assertEqual((self.state / "skills.toml.bak1").read_text(encoding="utf-8"), "# mine, first\n")
@@ -894,6 +911,12 @@ class TestFirstRun(SkillboxTestCase):
 
         blocked = self.run_cli("add", "alpha")
         self.assertNotIn("already mounted everywhere", blocked.stdout)
+
+        # A slot that fills up between the look and the link is named too, also to a quiet caller.
+        mod = _load_skillbox_module()
+        with mock.patch.object(mod.Path, "symlink_to", side_effect=FileExistsError):
+            self.assertEqual(mod.link_one({"claude": r_claude}, "late", plain / "beta", quiet=True),
+                             (0, 0, ["skip claude/late: entry appeared while linking"]))
 
 
 class TestHeadlessScaleAndDemo(SkillboxTestCase):

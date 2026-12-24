@@ -620,8 +620,7 @@ def link_one(roots, name, path, quiet=False):
             try:
                 dst.symlink_to(path)
             except FileExistsError:
-                if not quiet:
-                    print(f"skip {rname}/{name}: entry appeared while linking")
+                skip(rname, "entry appeared while linking")
                 continue
             linked += 1
             say(f"linked {rname}/{name} -> {path}")
@@ -1946,7 +1945,7 @@ def cmd_source_add(name, path, priority=None):
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
     print("nothing is linked yet: the next `skillbox sync` links every skill in it, except names that "
           "another source or installer already owns")
-    print(f"to leave some out, first add exclude = [\"skill-name\"] under [sources.{name}] in {MANIFEST}")
+    print(f"to leave some out, first add exclude = [\"skill-name\"] under [sources.{_toml_key(name)}] in {MANIFEST}")
     print(f"reverse: skillbox source rm {name}")
 
 
