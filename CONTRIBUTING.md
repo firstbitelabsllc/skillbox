@@ -12,7 +12,7 @@ Skillbox is a zero-dependency Python 3.11+ CLI for managing local AI coding-agen
    python3 --version
    ```
 
-2. Run the full hermetic test suite (never touches your real home directory or skill roots):
+2. Run the full hermetic test suite (never touches your real home directory or skill roots). One test installs the package into a fresh environment and types in the README quickstart; pip downloads `setuptools` for it unless your Python already has it:
 
    ```sh
    bash tests/run_all.sh

@@ -11,11 +11,11 @@ import fcntl
 import importlib.util
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -73,6 +73,15 @@ def _write_skill(parent: Path, name: str, body: str = "") -> Path:
     )
     (folder / "SKILL.md").write_text(content, encoding="utf-8")
     return folder
+
+
+def _child_cpu_seconds() -> float:
+    """CPU time used so far by finished child processes, Git included.
+
+    Unlike a clock, it does not grow while a busy machine makes them wait.
+    """
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
 
 
 class SkillboxTestCase(unittest.TestCase):
@@ -856,7 +865,7 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         ]
         self.write_manifest("\n".join(manifest_lines) + "\n")
 
-        t0 = time.monotonic()
+        cpu_before = _child_cpu_seconds()
         sync_res = self.run_cli("sync", "--no-pull")
         self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
         self.assertIn("150 skills resolved · linked=900", sync_res.stdout)
@@ -871,13 +880,14 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         self.assertTrue(status["parity_ok"])
 
         doc_res = self.run_cli("doctor", "--strict", "--json")
-        elapsed = time.monotonic() - t0
+        cpu_used = _child_cpu_seconds() - cpu_before
         self.assertEqual(doc_res.returncode, 0, doc_res.stdout)
         doc = json.loads(doc_res.stdout)
         self.assertEqual(doc["skills_installed"], 150)
         self.assertEqual(doc["blocking"], 0)
         self.assertEqual(doc["problems"], [])
-        self.assertLess(elapsed, 10.0, f"150x6 sync+status+strict doctor took {elapsed:.2f}s")
+        # Measured at 3 to 4 seconds of CPU on a Mac with a load of 80 to 170.
+        self.assertLess(cpu_used, 20.0, f"150x6 sync+status+strict doctor used {cpu_used:.2f}s of CPU")
 
     def test_examples_demo_end_to_end(self) -> None:
         res = subprocess.run(
