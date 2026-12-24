@@ -102,6 +102,8 @@ skillbox init --dry-run                       # preview detected hosts and manif
 skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
 ```
 
+`--source` takes your skills folder or the repository root above it. `init` also creates any skills folder a detected runtime does not have yet. The strict check in the next step expects the source to be a Git clone with everything committed and pushed.
+
 ### 3. Link and verify parity
 
 ```sh
@@ -178,7 +180,7 @@ priority = 2
 
 | Command | Mode | Purpose |
 | --- | --- | --- |
-| `skillbox init [--dry-run] [--force] [--json] [--source PATH]` | Write / Preview | Auto-detect installed runtimes and generate `~/.skillbox/skills.toml` |
+| `skillbox init [--dry-run] [--force] [--json] [--source PATH]` | Write / Preview | Auto-detect installed runtimes, create their missing skills folders, and generate `~/.skillbox/skills.toml` |
 | `skillbox status [--json]` | Read-only | One-screen summary of roots, sources, installed count, and parity |
 | `skillbox list` | Read-only | List installed skills alongside the source that actually backs each link |
 | `skillbox sync [--no-pull]` | Mutating | Preflight Git sources, pull unless `--no-pull`, relink winners, prune dead links |

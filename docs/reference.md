@@ -6,7 +6,8 @@
 
 ```text
 skillbox init [--dry-run] [--force] [--json] [--source PATH]
-                                    detect installed agent roots and write ~/.skillbox/skills.toml
+                                    detect installed agent roots, create their missing skills folders
+                                    and write ~/.skillbox/skills.toml
 skillbox status [--json]            read-only summary of roots, sources, skill count, and parity health
 skillbox list                       installed skills and the source repo each link resolves from
 skillbox new <name> [--repo ID]     scaffold a new skill and link it into target runtimes
@@ -30,6 +31,13 @@ skillbox --help | <cmd> --help      print usage without reading a manifest or ac
 ```
 
 All option validation happens before reading the manifest or acquiring the mutation lock, so typos and unknown flags fail closed with zero side effects.
+
+## First run
+
+- **Folders:** `init` creates every skills folder it writes into `[roots]` (for example `~/.claude/skills` when only `~/.claude` exists). `init --dry-run` prints the manifest and lists those folders as comments, and changes nothing.
+- **Source:** `--source` takes a folder of skills or a repository root that contains `skills/`. An empty folder is accepted, and `init` says that it found no skills there.
+- **Existing manifest:** `init` refuses to replace one. `init --force` first copies it to `$SKILLBOX_STATE_DIR` as `skills.toml.bak1`, `skills.toml.bak2` and so on. A manifest that is a symlink stays a symlink, and the file it points to gets the new text.
+- **Afterwards:** `sync` creates no folders. It names every configured skills folder that is missing and every slot where a real file or folder is in the way.
 
 ## Source precedence and sharing model
 

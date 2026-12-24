@@ -5,7 +5,8 @@ One SKILL.md folder, symlink-fanned into every runtime so every tool reads the s
 
 Commands:
   skillbox init [--dry-run] [--force] [--json] [--source PATH]
-                                     detect installed agent roots and write ~/.skillbox/skills.toml
+                                     detect installed agent roots, create their missing skills
+                                     folders and write ~/.skillbox/skills.toml
   skillbox status [--json]           read-only summary of roots, sources, skill count, and parity health
   skillbox list                      installed skills with their resolved source
   skillbox new <name> [--repo ID]    scaffold a new skill (default: your own repo) and link it everywhere
@@ -36,6 +37,7 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -556,13 +558,25 @@ def checked_source_roots(roots, src, name):
 
 def link_one(roots, name, path, quiet=False):
     """Idempotently symlink name -> absolute source path into every root.
-    Replaces any differing symlink in the configured slot; refuses real files/dirs."""
+    Replaces any differing symlink in the configured slot; refuses real files/dirs.
+
+    Returns (linked, relinked, skipped). `skipped` names every slot left alone and
+    why, so a quiet caller can still report it."""
     linked = relinked = 0
+    skipped = []
     target = str(path)
+
+    def say(line):
+        if not quiet:
+            print(line)
+
+    def skip(rname, why):
+        skipped.append(f"skip {rname}/{name}: {why}")
+        say(skipped[-1])
+
     for rname, root in roots.items():
         if not root.is_dir():
-            if not quiet:
-                print(f"skip {rname}/{name}: runtime root missing ({root}); mkdir it or remove it from [roots]")
+            skip(rname, f"runtime root missing ({root}); mkdir it or remove it from [roots]")
             continue
         dst = root / name
         if dst.is_symlink():
@@ -572,28 +586,23 @@ def link_one(roots, name, path, quiet=False):
                 continue
             state, preserved = _remove_slot_symlink(root, name)
             if state != "removed":
-                if not quiet:
-                    print(f"skip {rname}/{name}: entry changed while relinking; preserved at {preserved}")
+                skip(rname, f"entry changed while relinking; preserved at {preserved}")
                 continue
             try:
                 dst.symlink_to(path)
             except FileExistsError:
-                if not quiet:
-                    print(f"skip {rname}/{name}: entry appeared while relinking")
+                skip(rname, "entry appeared while relinking")
                 continue
             relinked += 1
-            if not quiet:
-                # Show the replaced target to surface an adopted foreign or drifted link.
-                print(f"relinked {rname}/{name}: replaced {cur} -> {path}")
+            # Show the replaced target to surface an adopted foreign or drifted link.
+            say(f"relinked {rname}/{name}: replaced {cur} -> {path}")
         elif dst.exists():
-            if not quiet:
-                print(f"skip {rname}/{name}: real file/dir present (symlinks only are replaceable)")
+            skip(rname, f"{dst} is a real file or folder; only links are replaced")
         else:
             dst.symlink_to(path)
             linked += 1
-            if not quiet:
-                print(f"linked {rname}/{name} -> {path}")
-    return linked, relinked
+            say(f"linked {rname}/{name} -> {path}")
+    return linked, relinked, skipped
 
 
 def _target_source(link, target, sources):
@@ -912,7 +921,7 @@ def cmd_new(roots, sources, name, repo=None):
     skill_dir.mkdir(parents=True, exist_ok=False)
     (skill_dir / "SKILL.md").write_text(SKILL_TEMPLATE.format(name=name))
     print(f"created {skill_dir}/SKILL.md  (source: {repo})")
-    linked, relinked = link_one(targets, name, skill_dir)
+    linked, relinked, _ = link_one(targets, name, skill_dir)
     print(f"mounted into {linked} runtime root(s)" + (f", relinked {relinked}" if relinked else ""))
 
 
@@ -1109,7 +1118,9 @@ def cmd_promote(roots, sources, name, to_id):
     shutil.move(str(path), str(new_path))
     print(f"promoted {name}: {src['id']} -> {to_id}")
     _, npath = resolve(name, sources)  # re-resolve winner (precedence may re-pick)
-    link_one(targets, name, npath or new_path, quiet=True)
+    _, _, skipped = link_one(targets, name, npath or new_path, quiet=True)
+    for line in skipped:
+        print(line)
     prune_dangling(roots, sources, quiet=True)
     print(f"relinked {name} -> {npath or new_path}")
     print(f"reverse with: skillbox promote {name} --to {src['id']}")
@@ -1121,8 +1132,8 @@ def cmd_add(roots, sources, skill, prefer=None):
     src, path = resolve(skill, sources, prefer)
     if not src:
         sys.exit(f"not found: {skill}" + (f" in source {prefer}" if prefer else " in any source"))
-    linked, relinked = link_one(checked_source_roots(roots, src, skill), skill, path)
-    if not linked and not relinked:
+    linked, relinked, skipped = link_one(checked_source_roots(roots, src, skill), skill, path)
+    if not linked and not relinked and not skipped:
         print(f"{skill}: already mounted everywhere in its source's target hosts")
 
 
@@ -1505,9 +1516,17 @@ def cmd_sync(roots, sources, no_pull=False):
     if recovery_problems:
         sys.exit("sync refused: legacy recovery journal(s) remain under active runtime root(s): "
                  + "; ".join(recovery_problems))
+    present = {rname for rname, root in roots.items() if root.is_dir()}
+    for rname, root in roots.items():
+        if rname not in present:  # once per folder, not once per skill
+            print(f"skip {rname}: skills folder is missing, nothing was linked there: {root}; "
+                  "create it or remove it from [roots]")
     linked = relinked = 0
     for name, (src, path) in plan.items():
-        added, updated = link_one(targets[name], name, path, quiet=True)
+        slots = {rname: root for rname, root in targets[name].items() if rname in present}
+        added, updated, skipped = link_one(slots, name, path, quiet=True)
+        for line in skipped:
+            print(line)
         linked += added
         relinked += updated
     cleaned = prune_dangling(roots, sources, quiet=True)
@@ -2088,28 +2107,59 @@ def _render_init_toml(roots, source_path):
     return "\n".join(lines)
 
 
+def _init_refusal(force):
+    """Why init must not write the manifest, or None. Asked again under the lock."""
+    if MANIFEST.is_symlink() and not MANIFEST.exists():
+        return (f"manifest already exists at {MANIFEST}, but it is a link to a missing file "
+                f"({os.readlink(MANIFEST)}); fix or remove the link first")
+    if MANIFEST.exists() and not force:
+        return f"manifest already exists at {MANIFEST}; pass --force to overwrite"
+    return None
+
+
+def _keep_manifest_copy():
+    """Copy the current manifest into the state folder, never over an older copy."""
+    old = MANIFEST.read_bytes()
+    for n in itertools.count(1):
+        copy = CONFIG_DIR / f"{MANIFEST.name}.bak{n}"
+        try:
+            with open(copy, "xb") as f:
+                f.write(old)
+            return copy
+        except FileExistsError:
+            continue
+
+
 def cmd_init(dry_run=False, force=False, as_json=False, source=None):
     roots, detected, used_fallback = _detect_hosts()
     if source is not None:
         if not source.strip():
             sys.exit("--source needs a non-empty path")
-        source_path = str(Path(os.path.expanduser(source)).resolve(strict=False))
+        given = Path(os.path.expanduser(source)).absolute()
+        # Same rule as `source add`: a repository root stands for its skills/ folder.
+        # Unlike `source add`, an empty or future folder is fine: `new` fills it.
+        fallback = given / "skills" if (given / "skills").is_dir() else given
+        source_path = str(_resolve_source_path(source) or fallback)
     else:
         source_path = "~/src/my-skills/skills"
+    n_skills = len(source_skills({"path": Path(os.path.expanduser(source_path)), "single_skill": None}))
     toml_text = _render_init_toml(roots, source_path)
+    root_paths = [Path(os.path.expanduser(path)) for path in roots.values()]
+    missing_roots = [path for path in root_paths if not path.is_dir()]
     exists = MANIFEST.exists()
-    would_write = (not exists) or force
+    refusal = _init_refusal(force)
 
     payload = {
         "manifest": str(MANIFEST),
         "exists": exists,
         "dry_run": dry_run,
         "force": force,
-        "would_write": would_write,
+        "would_write": refusal is None,
         "detected_hosts": detected,
         "used_fallback": used_fallback,
         "roots": roots,
-        "sources": {"personal": {"path": source_path, "priority": 1}},
+        "missing_roots": [str(path) for path in missing_roots],
+        "sources": {"personal": {"path": source_path, "priority": 1, "skills": n_skills}},
     }
 
     if dry_run:
@@ -2118,48 +2168,66 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
             print(json.dumps(payload, indent=2))
         else:
             print(toml_text, end="")
+            # Comments, so that redirected output is still a valid manifest.
+            if refusal:
+                print(f"# init would stop: {refusal}")
+            else:
+                for path in missing_roots:
+                    print(f"# init would also create the missing folder {path}")
+                if exists:
+                    print(f"# init would keep a copy of the current manifest in {CONFIG_DIR}")
         return 0
 
-    if exists and not force:
-        msg = f"manifest already exists at {MANIFEST}; pass --force to overwrite"
+    def refuse(why):
         if as_json:
-            payload["written"] = False
-            payload["error"] = msg
-            print(json.dumps(payload, indent=2))
+            print(json.dumps({**payload, "written": False, "error": why}, indent=2))
             return 1
-        sys.exit(msg)
+        sys.exit(why)
+
+    if refusal:
+        return refuse(refusal)
 
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     with mutation_lock():
-        if MANIFEST.exists() and not force:
-            msg = f"manifest already exists at {MANIFEST}; pass --force to overwrite"
-            if as_json:
-                payload["written"] = False
-                payload["error"] = msg
-                print(json.dumps(payload, indent=2))
-                return 1
-            sys.exit(msg)
-        tmp_name = f".{MANIFEST.name}.tmp.{secrets.token_hex(8)}"
-        tmp_path = MANIFEST.parent / tmp_name
+        refusal = _init_refusal(force)
+        if refusal:
+            return refuse(refusal)
+        # Folders first: if one cannot be made, there is no manifest naming it.
+        for path in missing_roots:
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                return refuse(f"cannot create the skills folder {path}: {error.strerror}; "
+                              "the manifest was not changed")
+        target = MANIFEST.resolve()  # a linked manifest stays a link; the file it names is replaced
+        tmp_path = target.with_name(f".{target.name}.tmp.{secrets.token_hex(8)}")
         try:
+            backup = _keep_manifest_copy() if MANIFEST.exists() else None
             tmp_path.write_text(toml_text, encoding="utf-8")
-            os.replace(tmp_path, MANIFEST)
+            os.replace(tmp_path, target)
+        except OSError as error:
+            return refuse(f"cannot write the manifest {target}: {error.strerror}; it was not changed")
         finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+            tmp_path.unlink(missing_ok=True)
 
     if as_json:
         payload["written"] = True
+        payload["backup"] = str(backup) if backup else None
         print(json.dumps(payload, indent=2))
     else:
+        for path in missing_roots:
+            print(f"created {path}")
+        if backup:
+            print(f"kept the previous manifest at {backup}")
         host_list = ", ".join(roots)
         suffix = " (starter defaults; no agent roots detected)" if used_fallback else ""
-        print(f"wrote {MANIFEST} with hosts: {host_list}{suffix}")
-        print(f"source: personal -> {source_path}")
+        linked_to = f" (a link to {target})" if MANIFEST.is_symlink() else ""
+        print(f"wrote {MANIFEST}{linked_to} with hosts: {host_list}{suffix}")
+        print(f"source: personal -> {source_path} ({n_skills} skills)")
+        if not n_skills:
+            print("no skills there yet: make one with `skillbox new <name>`, or point at another "
+                  "folder with `skillbox init --force --source PATH`")
         print("next: skillbox sync --no-pull && skillbox doctor")
     return 0
 

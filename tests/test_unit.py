@@ -546,6 +546,95 @@ class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):
             os.close(fd)
 
 
+class TestFirstRun(SkillboxTestCase):
+    def test_init_creates_missing_folders_and_accepts_a_repository_root(self) -> None:
+        (self.home / ".claude").mkdir()
+        (self.home / ".cursor" / "skills").mkdir(parents=True)
+        repo = self.root / "repo"
+        _write_skill(repo / "skills", "alpha")
+        folder = self.home / ".claude" / "skills"
+
+        preview = self.run_cli("init", "--dry-run", "--source", str(repo))
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn(f"# init would also create the missing folder {folder}\n", preview.stdout)
+        self.assertNotIn(str(self.home / ".cursor"), preview.stdout)
+        parsed = tomllib.loads(preview.stdout)  # redirected output is a valid manifest
+        self.assertEqual(parsed["sources"]["personal"]["path"], str(repo / "skills"))
+        self.assertFalse(folder.exists())
+        self.assertFalse(self.manifest.exists())
+
+        made = self.run_cli("init", "--source", str(repo))
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn(f"created {folder}\n", made.stdout)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(tomllib.loads(self.manifest.read_text(encoding="utf-8")), parsed)
+
+    def test_init_says_when_the_source_has_no_skills(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        res = self.run_cli("init", "--source", str(empty))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("no skills there yet", res.stdout)
+
+    def test_init_writes_no_manifest_when_a_folder_cannot_be_created(self) -> None:
+        (self.home / ".claude").mkdir()
+        blocker = self.home / ".claude" / "skills"
+        blocker.write_text("a file, not a folder\n", encoding="utf-8")
+        res = self.run_cli("init")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(str(blocker), res.stderr)
+        self.assertFalse(self.manifest.exists())
+        self.assertEqual(blocker.read_text(encoding="utf-8"), "a file, not a folder\n")
+
+    def test_init_force_keeps_the_old_manifest_and_a_linked_manifest_stays_linked(self) -> None:
+        tracked = self.root / "dotfiles" / "skills.toml"
+        tracked.parent.mkdir()
+        tracked.write_text("# mine, first\n", encoding="utf-8")
+        self.manifest.symlink_to(tracked)
+
+        first = self.run_cli("init", "--force")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(os.readlink(self.manifest), str(tracked))
+        self.assertIn("[roots]", tracked.read_text(encoding="utf-8"))
+        self.assertEqual((self.state / "skills.toml.bak1").read_text(encoding="utf-8"), "# mine, first\n")
+        self.assertIn(str(self.state / "skills.toml.bak1"), first.stdout)
+        self.assertEqual([p.name for p in tracked.parent.iterdir()], ["skills.toml"])
+
+        tracked.write_text("# mine, second\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("init", "--force").returncode, 0)
+        self.assertEqual((self.state / "skills.toml.bak1").read_text(encoding="utf-8"), "# mine, first\n")
+        self.assertEqual((self.state / "skills.toml.bak2").read_text(encoding="utf-8"), "# mine, second\n")
+
+        tracked.unlink()  # a dangling link is a mistake to report, not a free slot
+        dangling = self.run_cli("init", "--force")
+        self.assertNotEqual(dangling.returncode, 0)
+        self.assertIn("link to a missing file", dangling.stderr)
+        self.assertTrue(self.manifest.is_symlink())
+
+    def test_sync_names_missing_folders_and_blocked_slots(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_codex = self.root / "roots" / "codex"
+        r_claude.mkdir(parents=True)
+        plain = self.root / "plain"
+        _write_skill(plain, "alpha")
+        _write_skill(plain, "beta")
+        (r_claude / "alpha").mkdir()
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.plain]\npath = {json.dumps(str(plain))}\npriority = 1\n"
+        )
+        res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.count(str(r_codex)), 1, res.stdout)
+        self.assertIn(f"skip codex: skills folder is missing, nothing was linked there: {r_codex}", res.stdout)
+        self.assertIn(f"skip claude/alpha: {r_claude / 'alpha'} is a real file or folder", res.stdout)
+        self.assertIn("2 skills resolved · linked=1 ", res.stdout)
+        self.assertTrue((r_claude / "alpha").is_dir() and not (r_claude / "alpha").is_symlink())
+
+        blocked = self.run_cli("add", "alpha")
+        self.assertNotIn("already mounted everywhere", blocked.stdout)
+
+
 class TestHeadlessScaleAndDemo(SkillboxTestCase):
     def test_scale_150_skills_across_6_runtimes_headless(self) -> None:
         host_names = ("claude", "codex", "cursor", "antigravity", "grok", "hermes")
