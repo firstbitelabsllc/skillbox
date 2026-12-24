@@ -118,6 +118,30 @@ def _toml_string(s):
     return json.dumps(str(s))
 
 
+def _toml_key(name):
+    if re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return name
+    return _toml_string(name)
+
+
+def _atomic_write_text(path, text):
+    tmp_name = f".{path.name}.tmp.{secrets.token_hex(8)}"
+    tmp_path = path.parent / tmp_name
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists() or tmp_path.is_symlink():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def load():
     try:
         m = _load_manifest()
@@ -211,7 +235,7 @@ def source_skills(src):
     out = {}
     if src["path"].is_dir():
         for d in src["path"].iterdir():
-            if d.name not in excluded and (d / "SKILL.md").exists():
+            if not d.name.startswith(".") and d.name not in excluded and (d / "SKILL.md").exists():
                 out[d.name] = d
     return out
 
@@ -588,7 +612,12 @@ def link_one(roots, name, path, quiet=False):
             if not quiet:
                 print(f"skip {rname}/{name}: real file/dir present (symlinks only are replaceable)")
         else:
-            dst.symlink_to(path)
+            try:
+                dst.symlink_to(path)
+            except FileExistsError:
+                if not quiet:
+                    print(f"skip {rname}/{name}: entry appeared while linking")
+                continue
             linked += 1
             if not quiet:
                 print(f"linked {rname}/{name} -> {path}")
@@ -905,11 +934,11 @@ def cmd_new(roots, sources, name, repo=None):
         sys.exit(f"skill '{name}' already exists in source '{existing_src['id']}'. "
                  f"Use a different name (or '{name}-mine' to privately override a shared skill).")
     skill_dir = src["path"] / name
-    if skill_dir.exists():  # clean refusal: never let mkdir raise a traceback
+    if skill_dir.exists() or skill_dir.is_symlink():  # clean refusal: never let mkdir raise a traceback
         sys.exit(f"path already exists: {skill_dir}")
     targets = checked_source_roots(roots, src, name)
     skill_dir.mkdir(parents=True, exist_ok=False)
-    (skill_dir / "SKILL.md").write_text(SKILL_TEMPLATE.format(name=name))
+    (skill_dir / "SKILL.md").write_text(SKILL_TEMPLATE.format(name=name), encoding="utf-8")
     print(f"created {skill_dir}/SKILL.md  (source: {repo})")
     linked, relinked = link_one(targets, name, skill_dir)
     print(f"mounted into {linked} runtime root(s)" + (f", relinked {relinked}" if relinked else ""))
@@ -939,7 +968,7 @@ def skill_private_boundary(path, name, suffixes=None):
     if (path / ".keep-private").exists():
         reasons.append(".keep-private file")
     try:
-        if _KEEP_PRIVATE_RE.search((path / "SKILL.md").read_text(errors="replace")):
+        if _KEEP_PRIVATE_RE.search((path / "SKILL.md").read_text(encoding="utf-8", errors="replace")):
             reasons.append("KEEP-PRIVATE marker")
     except OSError:
         pass
@@ -1046,7 +1075,7 @@ def cmd_promote_org(sources, name):
     pj = {"name": name, "version": "0.1.0", "description": desc}
     if manifest.exists():  # idempotent: keep an already-chosen version
         try:
-            prev = json.loads(manifest.read_text())
+            prev = json.loads(manifest.read_text(encoding="utf-8"))
             if isinstance(prev, dict):
                 pj["version"] = prev.get("version", pj["version"])
         except (OSError, ValueError):
@@ -1054,7 +1083,7 @@ def cmd_promote_org(sources, name):
     aname, aemail = _git_author(path)
     if aname or aemail:
         pj["author"] = {"name": aname or "TODO", "email": aemail or "you@example.com"}
-    manifest.write_text(json.dumps(pj, indent=2) + "\n")
+    manifest.write_text(json.dumps(pj, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {manifest}  (Claude-Code plugin manifest; folder NOT moved)")
     entry = {"name": name, "description": desc, "version": pj["version"],
              "source": f"./plugins/{name}", "category": "productivity"}
@@ -1100,7 +1129,7 @@ def cmd_promote(roots, sources, name, to_id):
         sys.exit(f"cannot promote '{name}' to {to_id}: that source excludes it; remove the "
                  "name from its exclude list first")
     new_path = tgt["path"] / name
-    if new_path.exists():
+    if new_path.exists() or new_path.is_symlink():
         sys.exit(f"cannot promote: {new_path} already exists")
     _scrub_guard_promote(name, path, src["id"], to_id)
     targets = checked_source_roots(roots, tgt, name)
@@ -1895,11 +1924,25 @@ def cmd_source_add(name, path, priority=None):
                  "(or a repo root containing skills/)")
     if priority is None:  # lowest precedence: a teammate source never shadows your own
         priority = max([s["priority"] for s in sources], default=0) + 10
-    with open(MANIFEST, "a", encoding="utf-8") as f:
-        f.write(f'\n[sources.{name}]\npath = {_toml_string(resolved)}\npriority = {priority}\n')
+    existing = MANIFEST.read_text(encoding="utf-8")
+    sep = "\n" if existing and not existing.endswith("\n") else ""
+    updated = existing + sep + f"\n[sources.{_toml_key(name)}]\npath = {_toml_string(resolved)}\npriority = {priority}\n"
+    _atomic_write_text(MANIFEST, updated)
     n = len(source_skills({"path": resolved, "single_skill": None}))
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
     print(f"its skills are available to install, not auto-mounted. reverse: skillbox source rm {name}")
+
+
+def _matches_source_header(line, name):
+    stripped = line.strip()
+    for header in (f"[sources.{name}]", f"[sources.{_toml_string(name)}]"):
+        if stripped == header:
+            return True
+        if stripped.startswith(header):
+            rest = stripped[len(header):].lstrip()
+            if rest.startswith("#"):
+                return True
+    return False
 
 
 def cmd_source_rm(name):
@@ -1908,7 +1951,7 @@ def cmd_source_rm(name):
     `doctor`/`rm` to reconcile."""
     require_name(name)
     lines = MANIFEST.read_text(encoding="utf-8").splitlines(keepends=True)
-    start = next((i for i, line in enumerate(lines) if line.strip() == f"[sources.{name}]"), None)
+    start = next((i for i, line in enumerate(lines) if _matches_source_header(line, name)), None)
     if start is None:
         sys.exit(f"no source '{name}' in {MANIFEST}")
     end = start + 1
@@ -1920,7 +1963,7 @@ def cmd_source_rm(name):
     if start > 0 and lines[start - 1].strip() == "":  # drop the separating blank line we added
         start -= 1
     del lines[start:end]
-    MANIFEST.write_text("".join(lines), encoding="utf-8")
+    _atomic_write_text(MANIFEST, "".join(lines))
     print(f"removed source '{name}' from {MANIFEST}")
     print("skills it provided stay symlinked until you run `skillbox doctor`/`rm`.")
 
@@ -1959,6 +2002,7 @@ def gitinfo(path, n=25):
 
 
 def cmd_diff(sources, name):
+    name = require_name(name)
     src, path = resolve(name, sources)
     if not src:
         sys.exit(f"not found: {name}")
@@ -1972,6 +2016,7 @@ def cmd_diff(sources, name):
 
 
 def cmd_log(sources, name):
+    name = require_name(name)
     src, path = resolve(name, sources)
     if not src:
         sys.exit(f"not found: {name}")
@@ -2104,7 +2149,7 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
     else:
         source_path = "~/src/my-skills/skills"
     toml_text = _render_init_toml(roots, source_path)
-    exists = MANIFEST.exists()
+    exists = MANIFEST.exists() or MANIFEST.is_symlink()
     would_write = (not exists) or force
 
     payload = {
@@ -2139,7 +2184,7 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     with mutation_lock():
-        if MANIFEST.exists() and not force:
+        if (MANIFEST.exists() or MANIFEST.is_symlink()) and not force:
             msg = f"manifest already exists at {MANIFEST}; pass --force to overwrite"
             if as_json:
                 payload["written"] = False
@@ -2147,17 +2192,7 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
                 print(json.dumps(payload, indent=2))
                 return 1
             sys.exit(msg)
-        tmp_name = f".{MANIFEST.name}.tmp.{secrets.token_hex(8)}"
-        tmp_path = MANIFEST.parent / tmp_name
-        try:
-            tmp_path.write_text(toml_text, encoding="utf-8")
-            os.replace(tmp_path, MANIFEST)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        _atomic_write_text(MANIFEST, toml_text)
 
     if as_json:
         payload["written"] = True
