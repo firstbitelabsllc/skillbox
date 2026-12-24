@@ -200,7 +200,7 @@ Read [docs/reference.md](docs/reference.md) for full semantics, environment vari
 - **Local sources only:** `[sources.*]` entries are local filesystem paths. Skillbox has no background daemon and no remote catalog installer.
 - **Read before mounting:** Skillbox verifies symlink integrity and Git source health; it does not audit what a `SKILL.md` instructs an agent to do.
 - **Non-destructive by default:** Existing real files and directories in runtime slots are refused and preserved. Only symlinks are replaceable.
-- **PATH collision note:** An unrelated npm package also uses the name `skillbox`. `skillbox doctor --strict` detects this as `PATH-SHADOW`; verify with `command -v skillbox` and place `~/.local/bin` first on `PATH`.
+- **PATH collision note:** An unrelated npm package also uses the name `skillbox`. When that one comes first on `PATH`, `skillbox doctor --strict` reports `PATH-SHADOW`. Check with `command -v skillbox` and place `~/.local/bin` first on `PATH`.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting instructions.
 

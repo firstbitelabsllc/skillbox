@@ -18,6 +18,7 @@ import time
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BIN_PATH = REPO_ROOT / "bin" / "skillbox.py"
@@ -413,6 +414,50 @@ class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):
         )
         kinds_defects = {p["kind"] for p in json.loads(doc_defects.stdout)["problems"]}
         self.assertTrue({"OCCUPIED", "BROKEN", "DRIFTED", "PATH-SHADOW"}.issubset(kinds_defects), kinds_defects)
+
+    def _path_shadows(self, *command: str, path: str) -> list[str]:
+        res = subprocess.run(
+            [*command, "doctor", "--strict", "--json"],
+            env={
+                **os.environ,
+                "HOME": str(self.home),
+                "SKILLBOX_MANIFEST": str(self.manifest),
+                "SKILLBOX_STATE_DIR": str(self.state),
+                "PATH": f"{path}:/usr/bin:/bin",
+            },
+            capture_output=True,
+            text=True,
+        )
+        shadows = [p["detail"] for p in json.loads(res.stdout)["problems"] if p["kind"] == "PATH-SHADOW"]
+        self.assertEqual(res.returncode, 1 if shadows else 0, res.stdout)
+        return shadows
+
+    def test_path_shadow_means_typing_skillbox_starts_another_program(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        self.write_manifest(f"[roots]\nclaude = {json.dumps(str(r_claude))}\n")
+        ours = self.root / "ours"
+        rival = self.root / "rival"
+        ours.mkdir()
+        rival.mkdir()
+        launcher = ours / "skillbox"
+        launcher.symlink_to(BIN_PATH)
+        (rival / "skillbox").write_text("#!/bin/sh\necho rival\n", encoding="utf-8")
+        (rival / "skillbox").chmod(0o755)
+
+        run = (sys.executable, str(launcher))
+        self.assertEqual(self._path_shadows(*run, path=str(ours)), [])
+        self.assertEqual(self._path_shadows(*run, path=f"{ours}:{rival}"), [])
+        blocked = self._path_shadows(*run, path=f"{rival}:{ours}")
+        self.assertEqual(len(blocked), 1)
+        self.assertIn(str(rival / "skillbox"), blocked[0])
+
+        # Homebrew keeps npm programs beside its Python. A checkout run by that
+        # Python must still report the rival, neighbour or not.
+        mod = _load_skillbox_module()
+        with mock.patch.object(sys, "executable", str(rival / "python3")), \
+                mock.patch.dict(os.environ, {"PATH": str(rival)}):
+            self.assertEqual(mod.other_skillbox_on_path(), str(rival / "skillbox"))
 
     def test_remove_slot_symlink_preserves_real_files_and_changed_targets(self) -> None:
         mod = _load_skillbox_module()

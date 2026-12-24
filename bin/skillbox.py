@@ -40,6 +40,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -1104,7 +1105,6 @@ def cmd_promote(roots, sources, name, to_id):
         sys.exit(f"cannot promote: {new_path} already exists")
     _scrub_guard_promote(name, path, src["id"], to_id)
     targets = checked_source_roots(roots, tgt, name)
-    import shutil
     new_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(path), str(new_path))
     print(f"promoted {name}: {src['id']} -> {to_id}")
@@ -1560,35 +1560,27 @@ def is_installed_skill_link(path):
     return path.is_symlink() and not path.name.startswith(".")
 
 
-def other_skillbox_on_path(path_env=None, me=None):
-    """Return PATH entries named `skillbox` that are not this script.
+def _own_launchers():
+    """Resolved paths that start this copy of Skillbox."""
+    here = Path(__file__).resolve()
+    own = {here, Path(sys.argv[0]).resolve()}
+    # `python -m skillbox` in a virtual environment: pip wrote the launcher beside
+    # the interpreter. Trust that neighbour only when this file is installed in the
+    # same environment. A checkout run by Homebrew's Python also has a neighbour
+    # called `skillbox`, and that one is the npm program.
+    if sys.prefix != sys.base_prefix and here.is_relative_to(Path(sys.prefix).resolve()):
+        own.add((Path(sys.executable).parent / "skillbox").resolve())
+    return own
 
-    Non-blocking doctor signal for the npm/Homebrew name collision: another
-    CLI also called skillbox (no doctor/scrub) can win when PATH order is wrong.
+
+def other_skillbox_on_path():
+    """The program that typing `skillbox` starts, when that is not this one, else None.
+
+    npm and Homebrew also ship a CLI called skillbox (no doctor, no scrub). Only the
+    first match on PATH counts: a later one never runs.
     """
-    me = (me or Path(__file__)).resolve()
-    found = []
-    seen = set()
-    for d in (path_env if path_env is not None else os.environ.get("PATH", "")).split(os.pathsep):
-        if not d:
-            continue
-        cand = Path(d) / "skillbox"
-        try:
-            if not (cand.is_file() or cand.is_symlink()):
-                continue
-            if not os.access(cand, os.X_OK):
-                continue
-            resolved = cand.resolve()
-            if resolved == me:
-                continue
-            key = str(resolved)
-            if key in seen:
-                continue
-            seen.add(key)
-            found.append(str(cand))
-        except OSError:
-            continue
-    return found
+    first = shutil.which("skillbox")
+    return first if first and Path(first).resolve() not in _own_launchers() else None
 
 
 def source_git_problems(sources):
@@ -1766,11 +1758,12 @@ def doctor_problems(roots, sources):
 def cmd_doctor(roots, sources, as_json=False, strict=False):
     problems, installed, collisions, parity = doctor_problems(roots, sources)
     problems.extend(source_git_problems(sources))
-    for peer in other_skillbox_on_path():
+    peer = other_skillbox_on_path()
+    if peer:
         problems.append((
             "PATH-SHADOW", "skillbox",
-            f"another skillbox on PATH: {peer}; put this tool's dir first "
-            f"(npm/Homebrew name collision)",
+            f"typing skillbox starts another program: {peer}; put this tool's folder "
+            "first on PATH (npm/Homebrew name collision)",
         ))
     blocking_kinds = _STRICT_BLOCKING_DOCTOR_KINDS if strict else _BLOCKING_DOCTOR_KINDS
     blocking = [p for p in problems if p[0] in blocking_kinds]

@@ -63,7 +63,7 @@ Before `sync` migrates recovery journals, relinks, or prunes, it checks every de
 | `LEGACY-RECOVERY` | Blocking | Blocking | Legacy in-root recovery directory remains; run `skillbox sync --no-pull` |
 | `UNMANAGED` | Informational | Blocking | Symlink in a runtime root is not owned by any source or `external` |
 | `SHADOWED` | Informational | Blocking | Multiple sources define the same skill name |
-| `PATH-SHADOW` | Informational | Blocking | Another `skillbox` executable appears on `PATH` |
+| `PATH-SHADOW` | Informational | Blocking | Typing `skillbox` starts a different program, because that one comes first on `PATH` |
 | `SOURCE-MISSING` | Informational | Blocking | Configured source path does not exist |
 | `SOURCE-NOT-GIT` | Informational | Blocking | Source path is not inside a Git clone |
 | `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |
