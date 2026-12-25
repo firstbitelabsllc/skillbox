@@ -6,6 +6,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/skillbox-gate.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 unset SKILLBOX_PRIVATE_NAMES
+export SKILLBOX_PRIVATE_NAMES_OPTIONAL=1
 export HOME="$tmp/home"
 fails=0
 
@@ -41,7 +42,10 @@ hidden() {
 }
 
 fresh
-check "clean without a list, and says so" pass "private names NOT checked"
+check "clean without a list when that is allowed, and says so" pass "private names NOT checked"
+unset SKILLBOX_PRIVATE_NAMES_OPTIONAL
+check "stops without a list" fail "no private word list"
+export SKILLBOX_PRIVATE_NAMES_OPTIONAL=1
 
 for planted in "/Us""ers/someone/x" "/ho""me/someone/x" "box.tail""12ab.ts.net" \
   "acme.sen""try.io" "linear.a""pp/acme" "FB""L-12" "someone@""corp.net"; do
@@ -75,6 +79,28 @@ printf '# comment\n\nzeb''racorp\n' >"$HOME/.skillbox/private-names.txt"
 check "blank lines and comments match nothing" pass "clean"
 echo "ask Zeb""racorp" >"$tmp/repo/LICENSE"
 check "finds a name from the file, in any case and any text file" fail "LICENSE:1"
+
+export SKILLBOX_PRIVATE_NAMES="# only a comment"
+check "a variable with no words does not hide the file" fail "LICENSE:1"
+unset SKILLBOX_PRIVATE_NAMES
+
+fresh
+printf 'a\0ask zeb''racorp\n' >"$tmp/repo/blob.bin"
+printf 'zeb''racorp\n' >"$HOME/.skillbox/private-names.txt"
+check "finds a name in a binary file" fail "blob.bin"
+
+fresh
+printf '\\bzeb''racorp\\b\n' >"$HOME/.skillbox/private-names.txt"
+check "stops on a backslash code" fail "backslash code"
+
+fresh
+ln -s "$tmp/gone" "$HOME/.skillbox/private-names.txt"
+check "stops on a list that is a broken link" fail "private-names.txt"
+
+fresh
+git -C "$tmp/repo" config color.grep always
+echo "git@github.com:a/b.git" >"$tmp/repo/notes.md"
+check "allows example addresses with colour forced on" pass "clean"
 
 [ "$fails" -eq 0 ] && echo "public-ready gate test: ok"
 exit "$((fails > 0))"
