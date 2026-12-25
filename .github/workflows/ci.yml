@@ -42,6 +42,9 @@ jobs:
         run: python3 -m py_compile bin/skillbox.py skillbox/__init__.py skillbox/__main__.py skillbox/cli.py examples/demo.py tests/test_unit.py
 
       - name: Hermetic suite
+        env:
+          # CI has no private word list; the gate says the names were not checked.
+          SKILLBOX_PRIVATE_NAMES_OPTIONAL: "1"
         run: bash tests/run_all.sh
 
       - name: Sandbox demo smoke

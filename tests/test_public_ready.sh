@@ -5,7 +5,9 @@
 #
 # The private names are never written here. They come from
 # $SKILLBOX_PRIVATE_NAMES or ~/.skillbox/private-names.txt, one extended regular
-# expression per line. Without a list, the last line says they were not checked.
+# expression per line, without backslash codes such as \b. Without a list the
+# gate fails, unless SKILLBOX_PRIVATE_NAMES_OPTIONAL=1 (CI and outside
+# contributors), and then the last line says the names were not checked.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,18 +17,18 @@ offenders=0
 # A pattern that cannot be read stops the gate instead of passing it.
 search() {
   local rc=0
-  git grep -nIE "$@" || rc=$?
+  git grep --no-color -nE "$@" || rc=$?
   [ "$rc" -le 1 ] || { echo "public-ready gate: could not search, stopping" >&2; return 2; }
 }
 
-shapes=$(search -i \
+shapes=$(search -I -i \
   -e '/Users/[A-Za-z0-9._-]+' \
   -e '/home/[A-Za-z0-9._-]+' \
   -e '\.tail[0-9a-z]+\.ts\.net' \
   -e '[a-z0-9-]+\.sentry\.io' \
   -e 'linear\.app/[a-z0-9-]+' \
   -e '(^|[^A-Za-z0-9])FBL-[0-9]+')
-emails=$(search -o -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' |
+emails=$(search -I -o -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' |
   { grep -vE ':(git@github\.com|[^:]*@example\.(com|net|org))$' || true; })
 for hits in "$shapes" "$emails"; do
   if [ -n "$hits" ]; then
@@ -35,18 +37,39 @@ for hits in "$shapes" "$emails"; do
   fi
 done
 
-list="${SKILLBOX_PRIVATE_NAMES:-}"
-if [ -z "$list" ] && [ -e "$HOME/.skillbox/private-names.txt" ]; then
-  list=$(cat "$HOME/.skillbox/private-names.txt")
-fi
 # An empty line would match everything, so drop blanks and comments.
-list=$(printf '%s\n' "$list" | { grep -vE '^[[:space:]]*(#|$)' || true; })
-names_note=" (private names NOT checked: no list)"
-if [ -n "$list" ]; then
-  names_note=""
+words() { grep -vE '^[[:space:]]*(#|$)' || true; }
+list=$(printf '%s\n' "${SKILLBOX_PRIVATE_NAMES:-}" | words)
+file="$HOME/.skillbox/private-names.txt"
+if [ -z "$list" ] && { [ -e "$file" ] || [ -L "$file" ]; }; then
+  # A list that cannot be read, or is not plain text, must not look empty.
+  if [ ! -f "$file" ] || [ ! -r "$file" ] ||
+    [ "$(wc -c <"$file")" -ne "$(LC_ALL=C tr -d '\000' <"$file" | wc -c)" ]; then
+    echo "public-ready gate: private-names.txt is not a readable plain text file, stopping" >&2
+    exit 2
+  fi
+  list=$(words <"$file")
+fi
+names_note=""
+if [ -z "$list" ]; then
+  names_note=" (private names NOT checked: no list)"
+  if [ "${SKILLBOX_PRIVATE_NAMES_OPTIONAL:-}" != 1 ]; then
+    echo "public-ready gate: no private word list; add one, or set SKILLBOX_PRIVATE_NAMES_OPTIONAL=1" >&2
+    offenders=$((offenders + 1))
+  fi
+elif sed 's#\\[].[\(){}*+?|^$/-]##g' <<<"$list" | grep '\\' >/dev/null; then
+  # Only escaped punctuation means the same everywhere. Other codes can read as
+  # plain characters and find nothing.
+  echo "public-ready gate: a private pattern uses a backslash code, stopping" >&2
+  exit 2
+else
   # Say where, not what: this output can end up in a public log. Git repeats a
-  # pattern it cannot read in its error, so that is hidden too.
-  hits=$(search -i -f <(printf '%s\n' "$list") 2>/dev/null | cut -d: -f1,2) || {
+  # pattern it cannot read in its error, so that is hidden too. Binary files are
+  # searched as well, and twice: byte by byte, because a UTF-8 search gives up on
+  # a line with other bytes, and in the usual locale for accented letters.
+  hits=$({ search -i -f <(printf '%s\n' "$list") &&
+    LC_ALL=C search -i -f <(printf '%s\n' "$list"); } 2>/dev/null |
+    LC_ALL=C cut -d: -f1,2 | LC_ALL=C sort -u) || {
     echo "public-ready gate: a private pattern cannot be read, stopping" >&2
     exit 2
   }
