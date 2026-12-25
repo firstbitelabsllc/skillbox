@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# The public-ready gate must fail on a planted leak, and never print a private name.
+# Everything here is made up, and each planted text is split so this file stays clean.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/skillbox-gate.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+unset SKILLBOX_PRIVATE_NAMES
+export HOME="$tmp/home"
+fails=0
+
+fresh() {
+  rm -rf "$tmp/repo" "$HOME"
+  mkdir -p "$tmp/repo/tests" "$tmp/repo/docs" "$HOME/.skillbox"
+  cp "$here/test_public_ready.sh" "$tmp/repo/tests/"
+  echo "# Demo" >"$tmp/repo/README.md"
+  echo "<p>Demo</p>" >"$tmp/repo/docs/index.html"
+  git -C "$tmp/repo" init -q
+}
+
+# check <label> <pass|fail> <text the output must contain>
+check() {
+  git -C "$tmp/repo" add -A
+  out=$(bash "$tmp/repo/tests/test_public_ready.sh" 2>&1) && got=pass || got=fail
+  if [ "$got" = "$2" ] && [[ "$out" == *"$3"* ]]; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: wanted $2 with '$3', got $got: $out"
+    fails=$((fails + 1))
+  fi
+}
+
+# hidden <label>: the last output must not repeat the private pattern
+hidden() {
+  if [[ "$out" == *"$SKILLBOX_PRIVATE_NAMES"* ]]; then
+    echo "FAIL the output shows $1"
+    fails=$((fails + 1))
+  else
+    echo "ok   keeps $1 out of the output"
+  fi
+}
+
+fresh
+check "clean without a list, and says so" pass "private names NOT checked"
+
+for planted in "/Us""ers/someone/x" "/ho""me/someone/x" "box.tail""12ab.ts.net" \
+  "acme.sen""try.io" "linear.a""pp/acme" "FB""L-12" "someone@""corp.net"; do
+  fresh
+  echo "see $planted" >"$tmp/repo/notes.md"
+  check "finds $planted" fail "notes.md:1"
+done
+
+fresh
+echo "git@github.com:a/b.git and me@example.com" >"$tmp/repo/notes.md"
+check "allows example addresses" pass "clean"
+
+fresh
+echo "ask zeb""racorp" >"$tmp/repo/notes.md"
+export SKILLBOX_PRIVATE_NAMES="zeb""racorp"
+check "finds a name from the variable" fail "notes.md:1"
+hidden "a found name"
+
+fresh
+echo "# zeb""racorp" >>"$tmp/repo/tests/test_public_ready.sh"
+check "finds a name in the gate itself" fail "tests/test_public_ready.sh:"
+
+fresh
+export SKILLBOX_PRIVATE_NAMES="zeb(racorp"
+check "stops on a pattern it cannot read" fail "cannot be read"
+hidden "a pattern it cannot read"
+unset SKILLBOX_PRIVATE_NAMES
+
+fresh
+printf '# comment\n\nzeb''racorp\n' >"$HOME/.skillbox/private-names.txt"
+check "blank lines and comments match nothing" pass "clean"
+echo "ask Zeb""racorp" >"$tmp/repo/LICENSE"
+check "finds a name from the file, in any case and any text file" fail "LICENSE:1"
+
+[ "$fails" -eq 0 ] && echo "public-ready gate test: ok"
+exit "$((fails > 0))"
