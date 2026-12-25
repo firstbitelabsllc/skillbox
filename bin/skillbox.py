@@ -1895,6 +1895,147 @@ def skill_description(path):
 
 # ── source management (manifest edits) ──────────────────────────────────────
 
+def _resolve_manifest_write_target(path):
+    """Resolve the real file to replace when updating an existing manifest.
+
+    Preserves a symlinked manifest (for example ~/.skillbox/skills.toml linked
+    to a tracked repo file) by targeting its resolved regular file, while
+    failing closed on broken, looping, non-regular, untrusted, or home-escaping
+    symlinks.
+    """
+    try:
+        orig_st = os.lstat(path)
+    except OSError as error:
+        sys.exit(f"cannot update manifest {path}: {error}")
+
+    uid = os.getuid()
+    if stat.S_ISLNK(orig_st.st_mode):
+        try:
+            raw_link = os.readlink(path)
+            target = path.resolve(strict=True)
+            target_st = os.lstat(target)
+        except (OSError, RuntimeError) as error:
+            sys.exit(f"cannot update manifest {path}: symlink target cannot be resolved ({error})")
+        if not stat.S_ISREG(target_st.st_mode):
+            sys.exit(f"cannot update manifest {path}: symlink target {target} is not a regular file")
+        if target_st.st_uid != uid:
+            sys.exit(f"cannot update manifest {path}: symlink target {target} is not owned by the current user")
+        if target_st.st_mode & 0o002:
+            sys.exit(f"cannot update manifest {path}: symlink target {target} is world-writable")
+        parent_dir = target.parent
+        try:
+            parent_st = os.lstat(parent_dir)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} cannot be inspected ({error})")
+        if not stat.S_ISDIR(parent_st.st_mode):
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} is not a directory")
+        if parent_st.st_uid != uid:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} is not owned by the current user")
+        if parent_st.st_mode & 0o002:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} is world-writable")
+        home = Path.home().resolve(strict=False)
+        manifest_parent = path.parent.resolve(strict=False)
+        if _is_within(manifest_parent, home) and not _is_within(target, home):
+            sys.exit(f"cannot update manifest {path}: symlink target {target} escapes home directory {home}")
+        return target, parent_dir, parent_st, target_st, orig_st, raw_link
+
+    if not stat.S_ISREG(orig_st.st_mode):
+        sys.exit(f"cannot update manifest {path}: expected a regular file")
+    if orig_st.st_uid != uid:
+        sys.exit(f"cannot update manifest {path}: not owned by the current user")
+    try:
+        parent_dir = path.parent.resolve(strict=True)
+        parent_st = os.lstat(parent_dir)
+    except (OSError, RuntimeError) as error:
+        sys.exit(f"cannot update manifest {path}: parent directory cannot be resolved ({error})")
+    return parent_dir / path.name, parent_dir, parent_st, orig_st, orig_st, None
+
+
+def _write_manifest_text(path, text):
+    """Atomically update an existing manifest, preserving a valid symlink."""
+    target, parent_dir, parent_st, target_st, orig_st, raw_link = _resolve_manifest_write_target(path)
+    mode = (stat.S_IMODE(target_st.st_mode) & 0o644) | 0o600
+    tmp_name = f".{target.name}.tmp.{secrets.token_hex(8)}"
+    parent_fd = None
+    tmp_created = False
+    try:
+        try:
+            parent_fd = _open_runtime_dir(parent_dir)
+            held_parent = os.fstat(parent_fd)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} cannot be opened safely ({error})")
+        if (not stat.S_ISDIR(held_parent.st_mode)
+                or held_parent.st_dev != parent_st.st_dev
+                or held_parent.st_ino != parent_st.st_ino):
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} changed while opening")
+        if raw_link is not None and (held_parent.st_uid != os.getuid() or held_parent.st_mode & 0o002):
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} changed while opening")
+        try:
+            current_target = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target {target} changed before write ({error})")
+        if (not stat.S_ISREG(current_target.st_mode)
+                or current_target.st_dev != target_st.st_dev
+                or current_target.st_ino != target_st.st_ino):
+            sys.exit(f"cannot update manifest {path}: target {target} changed before write")
+
+        try:
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=parent_fd,
+            )
+            tmp_created = True
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if mode != 0o600:
+                    os.fchmod(handle.fileno(), mode)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: failed to stage replacement ({error})")
+
+        if raw_link is not None:
+            try:
+                now_link = os.lstat(path)
+                now_raw = os.readlink(path)
+            except OSError as error:
+                sys.exit(f"cannot update manifest {path}: symlink changed before replace ({error})")
+            if (not stat.S_ISLNK(now_link.st_mode)
+                    or now_link.st_dev != orig_st.st_dev
+                    or now_link.st_ino != orig_st.st_ino
+                    or now_raw != raw_link):
+                sys.exit(f"cannot update manifest {path}: symlink changed before replace")
+        try:
+            now_target = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target {target} changed before replace ({error})")
+        if (not stat.S_ISREG(now_target.st_mode)
+                or now_target.st_dev != target_st.st_dev
+                or now_target.st_ino != target_st.st_ino):
+            sys.exit(f"cannot update manifest {path}: target {target} changed before replace")
+
+        try:
+            os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            tmp_created = False
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: failed to replace target ({error})")
+    finally:
+        if tmp_created and parent_fd is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def _resolve_source_path(path):
     """A source path points at a skills dir (subfolders each holding SKILL.md).
     Accept either that dir or a repo root containing a `skills/` subdir; return
@@ -1927,7 +2068,7 @@ def cmd_source_add(name, path, priority=None):
     existing = MANIFEST.read_text(encoding="utf-8")
     sep = "\n" if existing and not existing.endswith("\n") else ""
     updated = existing + sep + f"\n[sources.{_toml_key(name)}]\npath = {_toml_string(resolved)}\npriority = {priority}\n"
-    _atomic_write_text(MANIFEST, updated)
+    _write_manifest_text(MANIFEST, updated)
     n = len(source_skills({"path": resolved, "single_skill": None}))
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
     print(f"its skills are available to install, not auto-mounted. reverse: skillbox source rm {name}")
@@ -1963,7 +2104,7 @@ def cmd_source_rm(name):
     if start > 0 and lines[start - 1].strip() == "":  # drop the separating blank line we added
         start -= 1
     del lines[start:end]
-    _atomic_write_text(MANIFEST, "".join(lines))
+    _write_manifest_text(MANIFEST, "".join(lines))
     print(f"removed source '{name}' from {MANIFEST}")
     print("skills it provided stay symlinked until you run `skillbox doctor`/`rm`.")
 
