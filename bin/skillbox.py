@@ -554,7 +554,10 @@ def _install_absolute_recovery_mount(journal_fd, target, expected_raw):
 
 
 def git_root(path):
-    d = path
+    try:
+        d = Path(path).resolve(strict=False)
+    except OSError:
+        return None
     while d != d.parent and not (d / ".git").exists():
         d = d.parent
     return d if (d / ".git").exists() else None
@@ -625,7 +628,7 @@ def link_one(roots, name, path, quiet=False):
 
 
 def _target_source(link, target, sources):
-    """Return the configured source whose path contains a link target, else None."""
+    """Return the most specific configured source containing a link target, else None."""
     candidate = Path(target)
     if not candidate.is_absolute():
         candidate = link.parent / candidate
@@ -633,13 +636,31 @@ def _target_source(link, target, sources):
         candidate = candidate.resolve(strict=False)
     except OSError:
         return None
+    best = None
+    best_key = None
     for src in sources:
         try:
-            candidate.relative_to(src["path"].resolve(strict=False))
-            return src
+            src_root = src["path"].resolve(strict=False)
+            candidate.relative_to(src_root)
         except (OSError, ValueError):
             continue
-    return None
+        excluded = link.name in src.get("exclude", ())
+        single = src.get("single_skill")
+        single_match = single is None or single == link.name
+        # Prefer the deepest matching source path; break ties in favor of a
+        # source that actually claims this slot name.
+        key = (len(src_root.parts), not excluded and single_match, single == link.name)
+        if best_key is None or key > best_key:
+            best = src
+            best_key = key
+    if best is None:
+        return None
+    if link.name in best.get("exclude", ()):
+        return None
+    single = best.get("single_skill")
+    if single is not None and single != link.name:
+        return None
+    return best
 
 
 def prune_dangling(roots, sources, quiet=False):
@@ -656,19 +677,24 @@ def prune_dangling(roots, sources, quiet=False):
                 target = os.readlink(link)
                 # Runtime roots are shared with other tools. Never unlink an
                 # unknown dangling symlink just because it happens to live
-                # beside Skillbox mounts.
-                host_sources = [src for src in sources if rname in src.get("hosts", roots)]
-                src = _target_source(link, target, host_sources)
+                # beside Skillbox mounts. Match against all sources first so a
+                # nested source scoped to another host prevents the enclosing
+                # parent source from pruning its link.
+                src = _target_source(link, target, sources)
                 if src is None:
                     if not quiet:
                         print(f"keep {rname}/{link.name}: target is outside configured sources")
+                    continue
+                if rname not in src.get("hosts", roots):
+                    if not quiet:
+                        print(f"keep {rname}/{link.name}: source '{src['id']}' does not manage host '{rname}'")
                     continue
                 # Only prune a genuinely-dead leaf (source dir present, skill folder
                 # gone). If the source's configured path is absent the whole source
                 # just blinked out (unmounted / mid-move): pruning then would silently
                 # unlink every skill of that source and report a false-clean fleet.
                 # For a single-skill source the configured path IS the skill.
-                if not src["path"].exists():
+                if not src["path"].is_dir():
                     if not quiet:
                         print(f"keep {rname}/{link.name}: source absent, not pruned (transient)")
                     continue
@@ -1629,6 +1655,9 @@ def source_git_problems(sources):
         if not path.exists():
             problems.append(("SOURCE-MISSING", src["id"], str(path)))
             continue
+        if not path.is_dir():
+            problems.append(("SOURCE-MISSING", src["id"], f"{path} is not a directory"))
+            continue
         root = git_root(path)
         if not root:
             problems.append((
@@ -1679,7 +1708,15 @@ def source_git_problems(sources):
             capture_output=True,
             text=True,
         )
-        if status.returncode == 0 and status.stdout.strip():
+        if status.returncode != 0:
+            err = (status.stderr or status.stdout).strip().splitlines()
+            reason = err[-1] if err else f"exit {status.returncode}"
+            problems.append((
+                "SOURCE-DIRTY",
+                src["id"],
+                f"{root} git status failed: {reason}",
+            ))
+        elif status.stdout.strip():
             problems.append((
                 "SOURCE-DIRTY",
                 src["id"],
