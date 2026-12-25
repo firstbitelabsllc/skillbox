@@ -624,5 +624,209 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         self.assertIn("Demo passed.", res.stdout)
 
 
+class TestGitRootAndPruneSafety(SkillboxTestCase):
+    def test_symlinked_git_source_enforces_health_and_rejects_non_dir(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        repo = self.root / "repo"
+        _write_skill(repo / "skills", "alpha")
+        _init_git_repo_with_upstream(repo, self.root / "remotes" / "repo.git")
+
+        skills_link = self.root / "skills-link"
+        skills_link.symlink_to(repo / "skills")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.linked]\npath = {json.dumps(str(skills_link))}\npriority = 1\n"
+        )
+
+        # Clean symlinked Git source mounts cleanly and is recognized as Git (not SOURCE-NOT-GIT)
+        ok_sync = self.run_cli("sync", "--no-pull")
+        self.assertEqual(ok_sync.returncode, 0, ok_sync.stderr)
+        ok_doc = self.run_cli("doctor", "--strict", "--json")
+        self.assertEqual(ok_doc.returncode, 0, ok_doc.stdout)
+        self.assertEqual(json.loads(ok_doc.stdout)["problems"], [])
+
+        # Dirty symlinked Git source must refuse sync --no-pull and surface SOURCE-DIRTY
+        (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+        dirty_sync = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(dirty_sync.returncode, 0)
+        self.assertIn("SOURCE-DIRTY", dirty_sync.stderr)
+        dirty_doc = self.run_cli("doctor", "--strict", "--json")
+        dirty_kinds = {p["kind"] for p in json.loads(dirty_doc.stdout)["problems"]}
+        self.assertIn("SOURCE-DIRTY", dirty_kinds)
+        self.assertNotIn("SOURCE-NOT-GIT", dirty_kinds)
+
+        # Detached symlinked Git source must also refuse sync --no-pull
+        (repo / "dirty.txt").unlink()
+        _git(repo, "checkout", "-q", "--detach", "HEAD")
+        det_sync = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(det_sync.returncode, 0)
+        self.assertIn("SOURCE-DETACHED", det_sync.stderr)
+
+        # A symlink inside a Git repo pointing outside to a non-Git dir must not inherit outer repo
+        plain = self.root / "plain"
+        _write_skill(plain / "skills", "beta")
+        escape_link = repo / "plain-link"
+        escape_link.symlink_to(plain / "skills")
+        mod = _load_skillbox_module()
+        self.assertIsNone(mod.git_root(escape_link))
+
+        # A regular file configured as a source path must emit SOURCE-MISSING (not inherit repo)
+        file_src = repo / "README.md"
+        file_src.write_text("not a dir\n", encoding="utf-8")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.badfile]\npath = {json.dumps(str(file_src))}\npriority = 1\n"
+        )
+        file_doc = self.run_cli("doctor", "--strict", "--json")
+        self.assertEqual(file_doc.returncode, 1)
+        file_probs = json.loads(file_doc.stdout)["problems"]
+        missing = [p for p in file_probs if p["kind"] == "SOURCE-MISSING" and p["where"] == "badfile"]
+        self.assertEqual(len(missing), 1, file_probs)
+        self.assertIn("not a directory", missing[0]["detail"])
+
+    def test_source_git_problems_fails_closed_on_git_status_error(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        repo = self.root / "repo"
+        _write_skill(repo / "skills", "alpha")
+        _init_git_repo_with_upstream(repo, self.root / "remotes" / "repo.git")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.main]\npath = {json.dumps(str(repo / 'skills'))}\npriority = 1\n"
+        )
+
+        # Corrupt .git/index so `git status --porcelain` exits non-zero
+        (repo / ".git" / "index").write_bytes(b"NOT_A_VALID_INDEX")
+        raw_status = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(raw_status.returncode, 0)
+
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(sync_res.returncode, 0)
+        self.assertIn("SOURCE-DIRTY", sync_res.stderr)
+
+        doc_res = self.run_cli("doctor", "--strict", "--json")
+        self.assertEqual(doc_res.returncode, 1)
+        probs = json.loads(doc_res.stdout)["problems"]
+        dirty = [p for p in probs if p["kind"] == "SOURCE-DIRTY"]
+        self.assertEqual(len(dirty), 1, probs)
+        self.assertIn("git status failed:", dirty[0]["detail"])
+
+    def test_prune_dangling_protects_nested_single_skill_nested_dir_and_excluded(self) -> None:
+        mod = _load_skillbox_module()
+        r_claude = self.root / "roots" / "claude"
+        r_ag = self.root / "roots" / "antigravity"
+        r_claude.mkdir(parents=True)
+        r_ag.mkdir(parents=True)
+
+        parent = self.root / "skills"
+        _write_skill(parent, "kept-parent-skill")
+        role_dir = parent / "role-one"
+        nested_dir = parent / "nested-pack"
+
+        roots = {"claude": r_claude, "antigravity": r_ag}
+        sources = [
+            {
+                "id": "parent",
+                "path": parent,
+                "priority": 1,
+                "single_skill": None,
+                "exclude": frozenset({"excluded-leaf"}),
+                "hosts": frozenset({"claude", "antigravity"}),
+            },
+            {
+                "id": "role-one",
+                "path": role_dir,
+                "priority": 10,
+                "single_skill": "role-one",
+                "exclude": frozenset(),
+                "hosts": frozenset({"antigravity"}),
+            },
+            {
+                "id": "nested",
+                "path": nested_dir,
+                "priority": 20,
+                "single_skill": None,
+                "exclude": frozenset(),
+                "hosts": frozenset({"antigravity"}),
+            },
+        ]
+
+        # Transiently absent nested single_skill and nested dir while parent exists
+        (r_ag / "role-one").symlink_to(role_dir)
+        (r_claude / "role-one").symlink_to(role_dir)
+        (r_ag / "sub-skill").symlink_to(nested_dir / "sub-skill")
+        (r_claude / "sub-skill").symlink_to(nested_dir / "sub-skill")
+        # Excluded leaf removed from parent must also not be pruned
+        (r_claude / "excluded-leaf").symlink_to(parent / "excluded-leaf")
+        # Genuinely removed leaf owned by parent MUST still be pruned
+        (r_claude / "removed-leaf").symlink_to(parent / "removed-leaf")
+
+        cleaned = mod.prune_dangling(roots, sources, quiet=True)
+        self.assertEqual(cleaned, 1)
+
+        self.assertTrue((r_ag / "role-one").is_symlink(), "absent nested single_skill must not be pruned")
+        self.assertTrue((r_claude / "role-one").is_symlink(), "host outside nested single_skill.hosts must not prune")
+        self.assertTrue((r_ag / "sub-skill").is_symlink(), "absent nested dir source must not be pruned")
+        self.assertTrue((r_claude / "sub-skill").is_symlink(), "host outside nested dir hosts must not prune")
+        self.assertTrue((r_claude / "excluded-leaf").is_symlink(), "excluded dangling link must not be pruned")
+        self.assertFalse((r_claude / "removed-leaf").is_symlink(), "genuinely removed parent leaf must be pruned")
+
+    def test_target_source_prefers_most_specific_and_respects_single_skill_and_exclude(self) -> None:
+        mod = _load_skillbox_module()
+        parent = self.root / "skills"
+        child = parent / "role-one"
+        link = self.root / "roots" / "claude" / "role-one"
+        sources = [
+            {
+                "id": "parent",
+                "path": parent,
+                "priority": 1,
+                "single_skill": None,
+                "exclude": frozenset(),
+                "hosts": frozenset({"claude", "antigravity"}),
+            },
+            {
+                "id": "role-one",
+                "path": child,
+                "priority": 10,
+                "single_skill": "role-one",
+                "exclude": frozenset(),
+                "hosts": frozenset({"antigravity"}),
+            },
+        ]
+        matched = mod._target_source(link, str(child), sources)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["id"], "role-one")
+
+        # Same-path tie-break prefers source that claims the slot over one that excludes it
+        tie_sources = [
+            {
+                "id": "excl",
+                "path": parent,
+                "priority": 1,
+                "single_skill": None,
+                "exclude": frozenset({"alpha"}),
+                "hosts": frozenset({"claude"}),
+            },
+            {
+                "id": "claim",
+                "path": parent,
+                "priority": 2,
+                "single_skill": "alpha",
+                "exclude": frozenset(),
+                "hosts": frozenset({"claude"}),
+            },
+        ]
+        tie_link = self.root / "roots" / "claude" / "alpha"
+        tie_matched = mod._target_source(tie_link, str(parent / "alpha"), tie_sources)
+        self.assertIsNotNone(tie_matched)
+        self.assertEqual(tie_matched["id"], "claim")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
