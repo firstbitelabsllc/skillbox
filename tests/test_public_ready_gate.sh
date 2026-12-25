@@ -102,5 +102,32 @@ git -C "$tmp/repo" config color.grep always
 echo "git@github.com:a/b.git" >"$tmp/repo/notes.md"
 check "allows example addresses with colour forced on" pass "clean"
 
+fresh
+printf 'a\0zeb''racorp \377\376\n' >"$tmp/repo/blob.bin"
+printf 'zeb''ra[- ]?corp\n' >"$HOME/.skillbox/private-names.txt"
+check "finds a pattern among bytes that are not text" fail "blob.bin"
+
+fresh
+printf 'caf\303\211 zeb''racorp\n' >"$tmp/repo/notes.md"
+printf 'caf\303\251 zeb''racorp\n' >"$HOME/.skillbox/private-names.txt"
+LC_ALL=en_US.UTF-8 check "ignores case in accented letters" fail "notes.md:1"
+
+fresh
+mkdir "$HOME/.skillbox/private-names.txt"
+check "stops on a list that is a folder" fail "not a readable plain text file"
+
+fresh
+printf 'z\0e\0b\0\n\0' >"$HOME/.skillbox/private-names.txt"
+check "stops on a list that is not plain text" fail "not a readable plain text file"
+
+fresh
+printf '\\`zeb''racorp\\'"'"'\n' >"$HOME/.skillbox/private-names.txt"
+check "stops on a buffer anchor" fail "backslash code"
+
+fresh
+printf 'zeb''ra\\.corp\n' >"$HOME/.skillbox/private-names.txt"
+echo "ask zeb""ra.corp" >"$tmp/repo/notes.md"
+check "reads an escaped dot" fail "notes.md:1"
+
 [ "$fails" -eq 0 ] && echo "public-ready gate test: ok"
 exit "$((fails > 0))"
