@@ -336,6 +336,199 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         self.assertNotIn("[sources.coworker]", after)
         self.assertIn("# trailing user comment", after)
 
+    def test_source_add_rm_preserves_symlinked_manifest(self) -> None:
+        import stat
+
+        self._setup_two_repos()
+        base_manifest = self.manifest.read_text(encoding="utf-8") + "\n# keep this comment\n"
+        extra = self.root / "extra-repo"
+        _write_skill(extra / "skills", "bonus")
+
+        # 1. Absolute symlink inside $HOME preserves symlink and safe target permissions (0o644)
+        dotfiles = self.home / "dotfiles"
+        dotfiles.mkdir(parents=True)
+        tracked = dotfiles / "skills.toml"
+        tracked.write_text(base_manifest, encoding="utf-8")
+        os.chmod(tracked, 0o644)
+
+        dot_skillbox = self.home / ".skillbox"
+        dot_skillbox.mkdir(parents=True)
+        linked = dot_skillbox / "skills.toml"
+        linked.symlink_to(tracked)
+
+        add_res = self.run_cli("source", "add", "coworker", str(extra), manifest=linked)
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        self.assertTrue(linked.is_symlink(), "source add replaced symlink with regular file")
+        self.assertEqual(os.readlink(linked), str(tracked))
+        self.assertIn("[sources.coworker]", tracked.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(os.lstat(tracked).st_mode), 0o644)
+        self.assertEqual(list(dot_skillbox.glob(".skills.toml.tmp.*")), [])
+        self.assertEqual(list(dotfiles.glob(".skills.toml.tmp.*")), [])
+
+        rm_res = self.run_cli("source", "rm", "coworker", manifest=linked)
+        self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
+        self.assertTrue(linked.is_symlink(), "source rm replaced symlink with regular file")
+        self.assertEqual(os.readlink(linked), str(tracked))
+        tracked_after = tracked.read_text(encoding="utf-8")
+        self.assertNotIn("[sources.coworker]", tracked_after)
+        self.assertIn("# keep this comment", tracked_after)
+        self.assertEqual(stat.S_IMODE(os.lstat(tracked).st_mode), 0o644)
+
+        # 2. Chained relative symlinks inside $HOME preserve every link spelling and target mode (0o600)
+        repo_dir = self.home / "repo"
+        config_dir = self.home / "config"
+        repo_dir.mkdir(parents=True)
+        config_dir.mkdir(parents=True)
+        rel_target = repo_dir / "skills.toml"
+        rel_target.write_text(base_manifest, encoding="utf-8")
+        os.chmod(rel_target, 0o600)
+
+        mid_link = config_dir / "skills.toml"
+        mid_link.symlink_to(os.path.join("..", "repo", "skills.toml"))
+        chained = dot_skillbox / "chained.toml"
+        chained.symlink_to(os.path.join("..", "config", "skills.toml"))
+
+        add_chain = self.run_cli("source", "add", "partner", str(extra), manifest=chained)
+        self.assertEqual(add_chain.returncode, 0, add_chain.stderr)
+        self.assertTrue(chained.is_symlink())
+        self.assertTrue(mid_link.is_symlink())
+        self.assertEqual(os.readlink(chained), os.path.join("..", "config", "skills.toml"))
+        self.assertEqual(os.readlink(mid_link), os.path.join("..", "repo", "skills.toml"))
+        self.assertIn("[sources.partner]", rel_target.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(os.lstat(rel_target).st_mode), 0o600)
+
+        rm_chain = self.run_cli("source", "rm", "partner", manifest=chained)
+        self.assertEqual(rm_chain.returncode, 0, rm_chain.stderr)
+        self.assertTrue(chained.is_symlink())
+        self.assertTrue(mid_link.is_symlink())
+        self.assertNotIn("[sources.partner]", rel_target.read_text(encoding="utf-8"))
+
+        # 3. Custom SKILLBOX_MANIFEST symlink outside $HOME still works for user-owned targets
+        custom_dir = self.root / "tracked-custom"
+        custom_dir.mkdir()
+        custom_target = custom_dir / "skills.toml"
+        custom_target.write_text(base_manifest, encoding="utf-8")
+        custom_link = self.root / "custom-link.toml"
+        custom_link.symlink_to(custom_target)
+
+        add_custom = self.run_cli("source", "add", "custom", str(extra), manifest=custom_link)
+        self.assertEqual(add_custom.returncode, 0, add_custom.stderr)
+        self.assertTrue(custom_link.is_symlink())
+        self.assertIn("[sources.custom]", custom_target.read_text(encoding="utf-8"))
+        rm_custom = self.run_cli("source", "rm", "custom", manifest=custom_link)
+        self.assertEqual(rm_custom.returncode, 0, rm_custom.stderr)
+        self.assertTrue(custom_link.is_symlink())
+        self.assertNotIn("[sources.custom]", custom_target.read_text(encoding="utf-8"))
+
+    def test_source_add_rm_fails_closed_on_broken_looping_and_escaping_manifest_symlinks(self) -> None:
+        self._setup_two_repos()
+        base_manifest = self.manifest.read_text(encoding="utf-8")
+        extra = self.root / "extra-repo"
+        _write_skill(extra / "skills", "bonus")
+        dot_skillbox = self.home / ".skillbox"
+        dot_skillbox.mkdir(parents=True)
+
+        # 1. Symlink inside $HOME escaping outside $HOME must fail closed without touching either path
+        outside_dir = self.root / "outside"
+        outside_dir.mkdir()
+        outside_target = outside_dir / "skills.toml"
+        outside_target.write_text(base_manifest, encoding="utf-8")
+        escaping = dot_skillbox / "escaping.toml"
+        escaping.symlink_to(os.path.relpath(outside_target, dot_skillbox))
+
+        add_esc = self.run_cli("source", "add", "coworker", str(extra), manifest=escaping)
+        self.assertNotEqual(add_esc.returncode, 0)
+        self.assertIn("escapes home directory", add_esc.stderr)
+        self.assertTrue(escaping.is_symlink())
+        self.assertEqual(outside_target.read_text(encoding="utf-8"), base_manifest)
+        self.assertEqual(list(outside_dir.glob(".skills.toml.tmp.*")), [])
+
+        rm_esc = self.run_cli("source", "rm", "team", manifest=escaping)
+        self.assertNotEqual(rm_esc.returncode, 0)
+        self.assertIn("escapes home directory", rm_esc.stderr)
+        self.assertTrue(escaping.is_symlink())
+        self.assertEqual(outside_target.read_text(encoding="utf-8"), base_manifest)
+
+        # 2. Broken/dangling symlink fails closed in both CLI and helper without creating target
+        missing_target = self.home / "missing-skills.toml"
+        broken = dot_skillbox / "broken.toml"
+        broken.symlink_to(missing_target)
+        add_broken = self.run_cli("source", "add", "coworker", str(extra), manifest=broken)
+        self.assertNotEqual(add_broken.returncode, 0)
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse(missing_target.exists())
+
+        mod = _load_skillbox_module()
+        with self.assertRaises(SystemExit):
+            mod._write_manifest_text(broken, base_manifest)
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse(missing_target.exists())
+
+        # 3. Symlink loop fails closed in both CLI and helper
+        loop_a = dot_skillbox / "loop-a.toml"
+        loop_b = dot_skillbox / "loop-b.toml"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        add_loop = self.run_cli("source", "add", "coworker", str(extra), manifest=loop_a)
+        self.assertNotEqual(add_loop.returncode, 0)
+        with self.assertRaises(SystemExit):
+            mod._write_manifest_text(loop_a, base_manifest)
+        self.assertTrue(loop_a.is_symlink())
+        self.assertTrue(loop_b.is_symlink())
+
+        # 4. Symlink to non-regular targets (directory and FIFO) fail closed without opening/blocking
+        dir_target = self.home / "manifest-dir"
+        dir_target.mkdir()
+        dir_link = dot_skillbox / "dir-link.toml"
+        dir_link.symlink_to(dir_target)
+        with self.assertRaises(SystemExit) as dir_ctx:
+            mod._write_manifest_text(dir_link, base_manifest)
+        self.assertIn("not a regular file", str(dir_ctx.exception))
+        self.assertTrue(dir_link.is_symlink())
+
+        fifo_target = self.home / "manifest.fifo"
+        os.mkfifo(fifo_target)
+        fifo_link = dot_skillbox / "fifo-link.toml"
+        fifo_link.symlink_to(fifo_target)
+        with self.assertRaises(SystemExit) as fifo_ctx:
+            mod._write_manifest_text(fifo_link, base_manifest)
+        self.assertIn("not a regular file", str(fifo_ctx.exception))
+        self.assertTrue(fifo_link.is_symlink())
+
+        # 5. World-writable symlink target or target directory fails closed
+        ww_dir = self.home / "ww-target-dir"
+        ww_dir.mkdir()
+        ww_file = ww_dir / "skills.toml"
+        ww_file.write_text(base_manifest, encoding="utf-8")
+        os.chmod(ww_file, 0o666)
+        ww_file_link = dot_skillbox / "ww-file.toml"
+        ww_file_link.symlink_to(ww_file)
+        try:
+            add_ww_file = self.run_cli("source", "add", "coworker", str(extra), manifest=ww_file_link)
+            self.assertNotEqual(add_ww_file.returncode, 0)
+            self.assertIn("world-writable", add_ww_file.stderr)
+            self.assertEqual(ww_file.read_text(encoding="utf-8"), base_manifest)
+
+            os.chmod(ww_file, 0o600)
+            os.chmod(ww_dir, 0o777)
+            add_ww_dir = self.run_cli("source", "add", "coworker", str(extra), manifest=ww_file_link)
+            self.assertNotEqual(add_ww_dir.returncode, 0)
+            self.assertIn("world-writable", add_ww_dir.stderr)
+            self.assertEqual(ww_file.read_text(encoding="utf-8"), base_manifest)
+        finally:
+            os.chmod(ww_dir, 0o700)
+            os.chmod(ww_file, 0o600)
+
+        # 6. Symlink to another user's file (e.g. /etc/hosts when non-root) fails closed
+        etc_hosts = Path("/etc/hosts")
+        if os.getuid() != 0 and etc_hosts.is_file():
+            foreign_link = self.root / "foreign-link.toml"
+            foreign_link.symlink_to(etc_hosts)
+            with self.assertRaises(SystemExit) as foreign_ctx:
+                mod._write_manifest_text(foreign_link, base_manifest)
+            self.assertIn("not owned by the current user", str(foreign_ctx.exception))
+            self.assertTrue(foreign_link.is_symlink())
+
     def test_dotted_source_names_inline_comments_and_hidden_skill_dirs(self) -> None:
         _, _, team_repo, _ = self._setup_two_repos()
 
