@@ -11,13 +11,16 @@ import fcntl
 import importlib.util
 import json
 import os
+import resource
+import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BIN_PATH = REPO_ROOT / "bin" / "skillbox.py"
@@ -71,6 +74,15 @@ def _write_skill(parent: Path, name: str, body: str = "") -> Path:
     )
     (folder / "SKILL.md").write_text(content, encoding="utf-8")
     return folder
+
+
+def _child_cpu_seconds() -> float:
+    """CPU time used so far by finished child processes, Git included.
+
+    Unlike a clock, it does not grow while a busy machine makes them wait.
+    """
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
 
 
 class SkillboxTestCase(unittest.TestCase):
@@ -166,6 +178,101 @@ class TestIdentityAndFailClosedCLI(SkillboxTestCase):
         ):
             res = self.run_cli(*bad_args, manifest=missing)
             self.assertNotEqual(res.returncode, 0, f"{bad_args} unexpectedly succeeded")
+
+    def test_what_was_typed_is_used_or_refused_before_anything_is_touched(self) -> None:
+        mod = _load_skillbox_module()
+        runtime = self.root / "claude"
+        runtime.mkdir()
+        plain = self.root / "plain"
+        _write_skill(plain, "alpha")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(runtime))}\n\n[sources.plain]\npath = {json.dumps(str(plain))}\n"
+        )
+        before = self.manifest.read_text(encoding="utf-8")
+        (runtime / "alpha").symlink_to(plain / "alpha")
+
+        for args, reason in (
+            (("rm", "alpha", "beta"), "rm does not take: beta"),
+            (("update", "plain"), "update does not take: plain"),
+            (("doctor", "srcub"), "doctor does not take: srcub"),
+            (("doctor", "scrub"), "doctor does not take: scrub"),
+            (("init", str(plain)), f"init does not take: {plain}"),
+            (("init", "--force", str(plain)), f"init does not take: {plain}"),
+            (("sync", "--no-pull", "alpha"), "sync does not take: alpha"),
+            (("source", "rm", "plain", "other"), "source rm does not take: other"),
+            (("scrub", "alpha", "beta"), "scrub does not take: beta"),
+            (("rm",), "rm needs <name>"),
+            (("rm", ""), "empty argument for rm"),
+            (("scrub", ""), "empty argument for scrub"),
+            (("source", "add", "mate"), "source add needs <path>"),
+            (("add", "alpha", "--source", ""), "--source needs a value"),
+            (("add", "alpha", "--source", "a", "--source", "b"), "--source is given twice"),
+            (("audit",), "unknown or incomplete command: 'audit'"),
+        ):
+            with self.subTest(args=args):
+                res = self.run_cli(*args)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(res.stdout, "")
+                self.assertIn(reason, res.stderr)
+                # Refused while reading the command line, not by a later step.
+                with self.assertRaises(SystemExit) as refused:
+                    mod._parse_args(list(args))
+                self.assertIn(reason, str(refused.exception))
+                self.assertEqual(self.manifest.read_text(encoding="utf-8"), before)
+                self.assertTrue((runtime / "alpha").is_symlink())
+        self.assertEqual(list(self.state.iterdir()), [], "a refused command took the lock or wrote state")
+
+        help_res = self.run_cli("source", "--help", manifest=self.root / "missing.toml")
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+
+    def test_options_work_before_or_after_the_name(self) -> None:
+        mod = _load_skillbox_module()
+        for before, after in (
+            (["new", "--repo", "mate", "a"], ["new", "a", "--repo", "mate"]),
+            (["add", "--source", "mate", "a"], ["add", "a", "--source", "mate"]),
+            (["retire", "--source", "mate", "a"], ["retire", "a", "--source", "mate"]),
+            (["promote", "--to", "org", "a"], ["promote", "a", "--to", "org"]),
+            (["scrub", "--json", "--to", "org", "a"], ["scrub", "a", "--to", "org", "--json"]),
+            (["source", "add", "--priority", "5", "a", "/p"], ["source", "add", "a", "/p", "--priority", "5"]),
+        ):
+            self.assertEqual(mod._parse_args(before), mod._parse_args(after))
+
+        plain = self.root / "plain"
+        _write_skill(plain, "alpha")
+        runtime = self.root / "claude"
+        runtime.mkdir()
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(runtime))}\n\n[sources.mate]\npath = {json.dumps(str(plain))}\n"
+        )
+        added = self.run_cli("add", "--source", "mate", "alpha")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertEqual(os.readlink(runtime / "alpha"), str(plain / "alpha"))
+        for args in (("scrub", "--to", "org", "ghost"), ("scrub", "ghost", "--to", "org")):
+            self.assertIn("not found: ghost", self.run_cli(*args).stderr)
+
+    def test_every_command_has_a_handler_and_help_text(self) -> None:
+        mod = _load_skillbox_module()
+        self.assertLessEqual(mod._MUTATING_COMMANDS, mod._COMMANDS.keys())
+        for command, (words, options) in mod._COMMANDS.items():
+            help_lines = [line for line in mod.__doc__.splitlines() if line.startswith(f"  skillbox {command} ")]
+            self.assertTrue(help_lines, command)
+            for token in (*words, *options):
+                self.assertIn(token, " ".join(help_lines), command)
+            if command != "init":  # init runs before the dispatcher
+                self.assertIn(f'command == "{command}"', BIN_PATH.read_text(encoding="utf-8"))
+
+    def test_older_python_gets_a_plain_message(self) -> None:
+        # None in sys.modules makes `import tomllib` fail as it does before Python 3.11.
+        res = subprocess.run(
+            [sys.executable, "-c",
+             "import runpy, sys; sys.modules['tomllib'] = None; "
+             "runpy.run_path(sys.argv[1], run_name='__main__')", str(BIN_PATH)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("skillbox needs Python 3.11 or newer", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
 
     def test_manifest_validation_fails_closed(self) -> None:
         r = self.root / "r"
@@ -272,6 +379,16 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         self.assertEqual(rev.returncode, 0, rev.stderr)
         self.assertTrue((personal_repo / "skills" / "promotable").is_dir())
         self.assertEqual(os.readlink(r_claude / "promotable"), str(personal_repo / "skills" / "promotable"))
+
+        # A slot taken by a real folder is named and left alone; the other slot is still relinked.
+        (r_claude / "promotable").unlink()
+        (r_claude / "promotable").mkdir()
+        partly = self.run_cli("promote", "promotable", "--to", "team")
+        self.assertEqual(partly.returncode, 0, partly.stderr)
+        self.assertIn(f"skip claude/promotable: {r_claude / 'promotable'} is a real file or folder", partly.stdout)
+        self.assertFalse((r_claude / "promotable").is_symlink())
+        self.assertEqual(os.readlink(r_codex / "promotable"), str(team_repo / "skills" / "promotable"))
+        self.assertEqual(self.run_cli("promote", "promotable", "--to", "personal").returncode, 0)
 
         # promote --to org requires SKILLBOX_ORG_REPO, blocks private skills, and writes idempotent plugin.json
         no_org = self.run_cli("promote", "promotable", "--to", "org")
@@ -397,6 +514,118 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         self.assertNotIn("Traceback", init_res.stderr)
 
 
+class TestMessagesSayWhatHappens(SkillboxTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.runtime = self.root / "roots" / "claude"
+        self.runtime.mkdir(parents=True)
+        self.repo = self.root / "repo"
+        _write_skill(self.repo / "skills", "alpha")
+        _init_git_repo_with_upstream(self.repo, self.root / "remotes" / "repo.git")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(self.runtime))}\n\n"
+            f"[sources.personal]\npath = {json.dumps(str(self.repo / 'skills'))}\npriority = 1\n"
+        )
+
+    def test_source_add_says_the_next_sync_links_everything(self) -> None:
+        mate = self.root / "mate"
+        _write_skill(mate, "matea")
+        _write_skill(mate, "mateb")
+        added = self.run_cli("source", "add", "mate", str(mate))
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertIn("the next `skillbox sync` links every skill in it", added.stdout)
+        self.assertIn('exclude = ["skill-name"] under [sources.mate]', added.stdout)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        self.assertEqual({link.name for link in self.runtime.iterdir()}, {"alpha", "matea", "mateb"})
+
+        dotted = self.run_cli("source", "add", "my.team", str(mate))
+        self.assertIn('exclude = ["skill-name"] under [sources."my.team"]', dotted.stdout)
+
+    def test_rm_says_sync_brings_the_skill_back_unless_excluded(self) -> None:
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        removed = self.run_cli("rm", "alpha")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertIn("the next `skillbox sync` links alpha again", removed.stdout)
+        self.assertIn("[sources.personal]", removed.stdout)
+        self.run_cli("sync", "--no-pull")
+        self.assertTrue((self.runtime / "alpha").is_symlink())
+
+        # Following the advice works, and then there is nothing left to warn about.
+        with self.manifest.open("a", encoding="utf-8") as f:
+            f.write('exclude = ["alpha"]\n')
+        self.assertNotIn("links alpha again", self.run_cli("rm", "alpha").stdout)
+        self.run_cli("sync", "--no-pull")
+        self.assertFalse((self.runtime / "alpha").is_symlink())
+
+        # The same for a source name with a dot: the hint must name the table the manifest really has.
+        mate = self.root / "mate"
+        _write_skill(mate, "one")
+        self.assertEqual(self.run_cli("source", "add", "my.team", str(mate)).returncode, 0)
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        table = self.run_cli("rm", "one").stdout.partition("to exclude under ")[2].partition(" in ")[0]
+        lines = self.manifest.read_text(encoding="utf-8").splitlines()
+        self.assertIn(table, lines)
+        lines.insert(lines.index(table) + 1, 'exclude = ["one"]')
+        self.write_manifest("\n".join(lines) + "\n")
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        self.assertFalse((self.runtime / "one").is_symlink())
+
+    def test_diff_shows_a_brand_new_skill_without_touching_the_index(self) -> None:
+        made = self.run_cli("new", "fresh")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        (self.repo / "skills" / "fresh" / "notes with space.txt").write_text("caf\u00e9 note\n", encoding="utf-8")
+        index = self.repo / ".git" / "index"
+        before = index.read_bytes()
+        diff = self.run_cli("diff", "fresh")
+        self.assertEqual(diff.returncode, 0, diff.stderr)
+        self.assertIn("+name: fresh", diff.stdout)
+        self.assertIn("+caf\u00e9 note", diff.stdout)
+        self.assertNotIn("no uncommitted changes", diff.stdout)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertIn("no uncommitted changes", self.run_cli("diff", "alpha").stdout)
+
+        # A repository with no commit yet: staged and unstaged files both count.
+        unborn = self.root / "unborn"
+        _write_skill(unborn / "skills", "first")
+        _git(unborn, "init", "-q", "-b", "main")
+        _git(unborn, "add", "-A")
+        self.assertEqual(self.run_cli("source", "add", "unborn", str(unborn)).returncode, 0)
+        self.assertIn("+name: first", self.run_cli("diff", "first").stdout)
+
+    def test_refused_sync_names_the_folder_and_the_reason(self) -> None:
+        note = self.repo / "note.txt"
+        note.write_text("half done\n", encoding="utf-8")
+        dirty = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(dirty.returncode, 0)
+        self.assertIn(f"SOURCE-DIRTY personal: {self.repo} has uncommitted source changes", dirty.stderr)
+        note.unlink()
+
+        shutil.rmtree(self.root / "remotes" / "repo.git")
+        offline = self.run_cli("sync")
+        self.assertNotEqual(offline.returncode, 0)
+        self.assertIn("a source could not be updated", offline.stderr)
+        self.assertIn(f"{self.repo}: fatal: ", offline.stderr)
+
+        gone = self.root / "gone"
+        with self.manifest.open("a", encoding="utf-8") as f:
+            f.write(f"\n[sources.gone]\npath = {json.dumps(str(gone))}\npriority = 2\n")
+        missing = self.run_cli("sync", "--no-pull")
+        self.assertIn(f"SOURCE-MISSING gone: {gone} does not exist", missing.stderr)
+
+        second = self.root / "roots" / "cursor"
+        second.mkdir()
+        (second / "alpha").symlink_to(self.repo / "skills" / "alpha")
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(self.runtime))}\ncursor = {json.dumps(str(second))}\n\n"
+            f"[sources.personal]\npath = {json.dumps(str(self.repo / 'skills'))}\nhosts = ['claude']\n"
+        )
+        off_host = self.run_cli("sync", "--no-pull")
+        self.assertIn(f"{second / 'alpha'} (cursor)", off_host.stderr)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+
 class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):
     def test_doctor_strict_detects_git_source_and_mount_defects(self) -> None:
         r_claude = self.root / "roots" / "claude"
@@ -473,6 +702,50 @@ class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):
         )
         kinds_defects = {p["kind"] for p in json.loads(doc_defects.stdout)["problems"]}
         self.assertTrue({"OCCUPIED", "BROKEN", "DRIFTED", "PATH-SHADOW"}.issubset(kinds_defects), kinds_defects)
+
+    def _path_shadows(self, *command: str, path: str) -> list[str]:
+        res = subprocess.run(
+            [*command, "doctor", "--strict", "--json"],
+            env={
+                **os.environ,
+                "HOME": str(self.home),
+                "SKILLBOX_MANIFEST": str(self.manifest),
+                "SKILLBOX_STATE_DIR": str(self.state),
+                "PATH": f"{path}:/usr/bin:/bin",
+            },
+            capture_output=True,
+            text=True,
+        )
+        shadows = [p["detail"] for p in json.loads(res.stdout)["problems"] if p["kind"] == "PATH-SHADOW"]
+        self.assertEqual(res.returncode, 1 if shadows else 0, res.stdout)
+        return shadows
+
+    def test_path_shadow_means_typing_skillbox_starts_another_program(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        self.write_manifest(f"[roots]\nclaude = {json.dumps(str(r_claude))}\n")
+        ours = self.root / "ours"
+        rival = self.root / "rival"
+        ours.mkdir()
+        rival.mkdir()
+        launcher = ours / "skillbox"
+        launcher.symlink_to(BIN_PATH)
+        (rival / "skillbox").write_text("#!/bin/sh\necho rival\n", encoding="utf-8")
+        (rival / "skillbox").chmod(0o755)
+
+        run = (sys.executable, str(launcher))
+        self.assertEqual(self._path_shadows(*run, path=str(ours)), [])
+        self.assertEqual(self._path_shadows(*run, path=f"{ours}:{rival}"), [])
+        blocked = self._path_shadows(*run, path=f"{rival}:{ours}")
+        self.assertEqual(len(blocked), 1)
+        self.assertIn(str(rival / "skillbox"), blocked[0])
+
+        # Homebrew keeps npm programs beside its Python. A checkout run by that
+        # Python must still report the rival, neighbour or not.
+        mod = _load_skillbox_module()
+        with mock.patch.object(sys, "executable", str(rival / "python3")), \
+                mock.patch.dict(os.environ, {"PATH": str(rival)}):
+            self.assertEqual(mod.other_skillbox_on_path(), str(rival / "skillbox"))
 
     def test_remove_slot_symlink_preserves_real_files_and_changed_targets(self) -> None:
         mod = _load_skillbox_module()
@@ -561,6 +834,134 @@ class TestPreflightSafetyRecoveryAndLocking(SkillboxTestCase):
             os.close(fd)
 
 
+class TestFirstRun(SkillboxTestCase):
+    def test_init_creates_missing_folders_and_accepts_a_repository_root(self) -> None:
+        (self.home / ".claude").mkdir()
+        (self.home / ".cursor" / "skills").mkdir(parents=True)
+        repo = self.root / "repo"
+        _write_skill(repo / "skills", "alpha")
+        folder = self.home / ".claude" / "skills"
+
+        preview = self.run_cli("init", "--dry-run", "--source", str(repo))
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn(f"# init would also create the missing folder {folder}\n", preview.stdout)
+        self.assertNotIn(str(self.home / ".cursor"), preview.stdout)
+        parsed = tomllib.loads(preview.stdout)  # redirected output is a valid manifest
+        self.assertEqual(parsed["sources"]["personal"]["path"], str(repo / "skills"))
+        self.assertFalse(folder.exists())
+        self.assertFalse(self.manifest.exists())
+
+        made = self.run_cli("init", "--source", str(repo))
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn(f"created {folder}\n", made.stdout)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(tomllib.loads(self.manifest.read_text(encoding="utf-8")), parsed)
+
+    def test_init_says_when_the_source_has_no_skills(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        res = self.run_cli("init", "--source", str(empty))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("no skills there yet", res.stdout)
+
+    def test_init_writes_no_manifest_when_a_folder_cannot_be_created(self) -> None:
+        (self.home / ".claude").mkdir()
+        blocker = self.home / ".claude" / "skills"
+        blocker.write_text("a file, not a folder\n", encoding="utf-8")
+        res = self.run_cli("init")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(str(blocker), res.stderr)
+        self.assertFalse(self.manifest.exists())
+        self.assertEqual(blocker.read_text(encoding="utf-8"), "a file, not a folder\n")
+
+    def test_init_keeps_a_manifest_that_appears_while_it_waits_for_the_lock(self) -> None:
+        mod = _load_skillbox_module()
+
+        @contextmanager
+        def someone_else_was_first():
+            self.write_manifest("# theirs\n")
+            yield
+
+        with mock.patch.object(mod, "MANIFEST", self.manifest), \
+                mock.patch.object(mod, "CONFIG_DIR", self.state), \
+                mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(mod, "mutation_lock", someone_else_was_first), \
+                self.assertRaisesRegex(SystemExit, "already exists"):
+            mod.cmd_init()
+        self.assertEqual(self.manifest.read_text(encoding="utf-8"), "# theirs\n")
+
+    def test_init_force_keeps_the_old_manifest_and_a_linked_manifest_stays_linked(self) -> None:
+        tracked = self.root / "dotfiles" / "skills.toml"
+        tracked.parent.mkdir()
+        tracked.write_text("# mine, first\n", encoding="utf-8")
+        self.manifest.symlink_to(tracked)
+
+        self.addCleanup(os.umask, os.umask(0o022))  # the usual one: new files are readable by everyone
+        first = self.run_cli("init", "--force")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(os.readlink(self.manifest), str(tracked))
+        self.assertIn("[roots]", tracked.read_text(encoding="utf-8"))
+        self.assertEqual((self.state / "skills.toml.bak1").read_text(encoding="utf-8"), "# mine, first\n")
+        self.assertIn(str(self.state / "skills.toml.bak1"), first.stdout)
+        # The copy is as private as the manifest that `init` writes.
+        self.assertEqual((self.state / "skills.toml.bak1").stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in tracked.parent.iterdir()], ["skills.toml"])
+
+        # A write cut off halfway leaves the file the link names whole, and no scraps beside it.
+        whole = tracked.read_text(encoding="utf-8")
+        mod = _load_skillbox_module()
+        with mock.patch.object(mod, "MANIFEST", self.manifest), \
+                mock.patch.object(mod, "CONFIG_DIR", self.state), \
+                mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(mod.os, "fsync", side_effect=OSError(28, "No space left on device")), \
+                self.assertRaisesRegex(SystemExit, "No space left on device; it was not changed"):
+            mod.cmd_init(force=True)
+        self.assertEqual(tracked.read_text(encoding="utf-8"), whole)
+        self.assertEqual([p.name for p in tracked.parent.iterdir()], ["skills.toml"])
+        self.assertTrue(self.manifest.is_symlink())
+        (self.state / "skills.toml.bak2").unlink()
+
+        tracked.write_text("# mine, second\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("init", "--force").returncode, 0)
+        self.assertEqual((self.state / "skills.toml.bak1").read_text(encoding="utf-8"), "# mine, first\n")
+        self.assertEqual((self.state / "skills.toml.bak2").read_text(encoding="utf-8"), "# mine, second\n")
+
+        tracked.unlink()  # a dangling link is a mistake to report, not a free slot
+        dangling = self.run_cli("init", "--force")
+        self.assertNotEqual(dangling.returncode, 0)
+        self.assertIn("link to a missing file", dangling.stderr)
+        self.assertTrue(self.manifest.is_symlink())
+
+    def test_sync_names_missing_folders_and_blocked_slots(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_codex = self.root / "roots" / "codex"
+        r_claude.mkdir(parents=True)
+        plain = self.root / "plain"
+        _write_skill(plain, "alpha")
+        _write_skill(plain, "beta")
+        (r_claude / "alpha").mkdir()
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.plain]\npath = {json.dumps(str(plain))}\npriority = 1\n"
+        )
+        res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.count(str(r_codex)), 1, res.stdout)
+        self.assertIn(f"skip codex: skills folder is missing, nothing was linked there: {r_codex}", res.stdout)
+        self.assertIn(f"skip claude/alpha: {r_claude / 'alpha'} is a real file or folder", res.stdout)
+        self.assertIn("2 skills resolved · linked=1 ", res.stdout)
+        self.assertTrue((r_claude / "alpha").is_dir() and not (r_claude / "alpha").is_symlink())
+
+        blocked = self.run_cli("add", "alpha")
+        self.assertNotIn("already mounted everywhere", blocked.stdout)
+
+        # A slot that fills up between the look and the link is named too, also to a quiet caller.
+        mod = _load_skillbox_module()
+        with mock.patch.object(mod.Path, "symlink_to", side_effect=FileExistsError):
+            self.assertEqual(mod.link_one({"claude": r_claude}, "late", plain / "beta", quiet=True),
+                             (0, 0, ["skip claude/late: entry appeared while linking"]))
+
+
 class TestHeadlessScaleAndDemo(SkillboxTestCase):
     def test_scale_150_skills_across_6_runtimes_headless(self) -> None:
         host_names = ("claude", "codex", "cursor", "antigravity", "grok", "hermes")
@@ -590,7 +991,7 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         ]
         self.write_manifest("\n".join(manifest_lines) + "\n")
 
-        t0 = time.monotonic()
+        cpu_before = _child_cpu_seconds()
         sync_res = self.run_cli("sync", "--no-pull")
         self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
         self.assertIn("150 skills resolved · linked=900", sync_res.stdout)
@@ -605,13 +1006,14 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         self.assertTrue(status["parity_ok"])
 
         doc_res = self.run_cli("doctor", "--strict", "--json")
-        elapsed = time.monotonic() - t0
+        cpu_used = _child_cpu_seconds() - cpu_before
         self.assertEqual(doc_res.returncode, 0, doc_res.stdout)
         doc = json.loads(doc_res.stdout)
         self.assertEqual(doc["skills_installed"], 150)
         self.assertEqual(doc["blocking"], 0)
         self.assertEqual(doc["problems"], [])
-        self.assertLess(elapsed, 10.0, f"150x6 sync+status+strict doctor took {elapsed:.2f}s")
+        # Measured at 3 to 4 seconds of CPU on a Mac with a load of 80 to 170.
+        self.assertLess(cpu_used, 20.0, f"150x6 sync+status+strict doctor used {cpu_used:.2f}s of CPU")
 
     def test_examples_demo_end_to_end(self) -> None:
         res = subprocess.run(

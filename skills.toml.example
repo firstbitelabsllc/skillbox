@@ -46,10 +46,11 @@ path = "~/src/solo-skill"
 priority = 3
 single_skill = "solo"
 
-# Selective local source (for example a teammate's clone):
+# A teammate's clone. `skillbox sync` links every skill in it, except names a
+# higher-priority source already provides. List the ones to leave out:
 # [sources.coworker]
 # path = "~/src/coworker-skills/skills"
 # priority = 50
-# Mount one skill selectively with: skillbox add <name> --source coworker
+# exclude = ["not-this-one"]
 #
 # Sources are local filesystem paths only.

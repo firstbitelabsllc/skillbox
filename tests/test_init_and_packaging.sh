@@ -126,22 +126,58 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 assert "\u2014" not in text, "README.md contains an em dash"
 ' "$REPO_ROOT/README.md"
 
-# ── 5. Optional offline wheel/console-script smoke if setuptools is present ─
-if python3 -c 'import setuptools, pip' >/dev/null 2>&1; then
-  PKG_SRC="$SB_TMP/pkg-src"
-  mkdir -p "$PKG_SRC"
-  cp -R "$REPO_ROOT/pyproject.toml" "$REPO_ROOT/README.md" "$REPO_ROOT/LICENSE" \
-        "$REPO_ROOT/bin" "$REPO_ROOT/skillbox" "$PKG_SRC/"
-  VENV="$SB_TMP/pkg-venv"
-  python3 -m venv --system-site-packages "$VENV"
-  sb_ok "pip install --no-build-isolation --no-deps . succeeds" \
-    "$VENV/bin/python" -m pip install -q --no-build-isolation --no-deps "$PKG_SRC"
-  installed_ver="$("$VENV/bin/skillbox" --version)"
-  sb_eq "installed console script --version matches" "$installed_ver" "$bin_ver"
-  installed_init="$(HOME="$HOME_ALL" SKILLBOX_MANIFEST="$SB_TMP/venv-skills.toml" "$VENV/bin/skillbox" init --dry-run --json)"
-  sb_contains "installed console script init detects antigravity" "$installed_init" '"antigravity"'
+# ── 5. The README quickstart, typed into a real installed package ───────────
+# Laid out the way pipx does it: the launcher lives in its own environment and
+# PATH finds it through a link in ~/.local/bin. The commands come from README.md.
+PKG_SRC="$SB_TMP/pkg-src"
+mkdir -p "$PKG_SRC"
+cp -R "$REPO_ROOT/pyproject.toml" "$REPO_ROOT/README.md" "$REPO_ROOT/LICENSE" \
+      "$REPO_ROOT/bin" "$REPO_ROOT/skillbox" "$PKG_SRC/"
+VENV="$SB_TMP/pkg-venv"
+PIP_LOG="$SB_TMP/pip.log"
+pip_install() { "$VENV/bin/python" -m pip install -q --disable-pip-version-check --no-deps "$@" "$PKG_SRC" >>"$PIP_LOG" 2>&1; }
+# pip downloads setuptools to build the package. Offline, use this Python's own copy.
+install_package() {
+  python3 -m venv "$VENV" && pip_install && return
+  python3 -m venv --clear --system-site-packages "$VENV" && pip_install --no-build-isolation
+}
+
+if install_package; then
+  _sb_pass "package installs into a fresh environment"
+  sb_eq "installed console script --version matches" "$("$VENV/bin/skillbox" --version)" "$bin_ver"
+
+  HOME_QS="$SB_TMP/home-quickstart"
+  mkdir -p "$HOME_QS/.claude" "$HOME_QS/.agents" "$HOME_QS/.cursor" "$HOME_QS/.local/bin" "$HOME_QS/src/my-skills/skills"
+  ln -s "$VENV/bin/skillbox" "$HOME_QS/.local/bin/skillbox"
+  _sb_mkskill "$HOME_QS/src/my-skills/skills" hello
+  _sb_initrepo "$HOME_QS/src/my-skills"
+  qs() { env -u SKILLBOX_MANIFEST -u SKILLBOX_STATE_DIR HOME="$HOME_QS" PATH="${QS_PATH:-$HOME_QS/.local/bin}:/usr/bin:/bin" "$@"; }
+
+  steps="$(awk '/^### 2\. /{on=1} /^Example output/{on=0} on && /^skillbox /{sub(/ *#.*/, ""); print}' "$REPO_ROOT/README.md")"
+  sb_eq "README quickstart still has five steps" "$(printf '%s\n' "$steps" | wc -l | tr -d ' ')" "5"
+  while IFS= read -r step; do
+    sb_ok "README step works: $step" qs sh -c "$step"
+  done <<< "$steps"
+  for r in .claude .agents .cursor; do
+    sb_link "hello linked in ~/$r/skills" "$HOME_QS/$r/skills/hello" "$HOME_QS/src/my-skills/skills/hello"
+  done
+  sb_eq "strict doctor ends the way the README shows" "$(qs skillbox doctor --strict)" "doctor: clean (1 skills across 3 runtimes)"
+  # -P: do not import the skillbox folder of the checkout this test may run in.
+  sb_ok "python -m skillbox knows its own launcher" qs "$VENV/bin/python" -P -m skillbox doctor --strict
+
+  # The unrelated npm program of the same name, first and then second on PATH.
+  mkdir -p "$SB_TMP/npm-bin"
+  printf '#!/bin/sh\necho npm skillbox\n' > "$SB_TMP/npm-bin/skillbox"
+  chmod +x "$SB_TMP/npm-bin/skillbox"
+  QS_PATH="$SB_TMP/npm-bin:$HOME_QS/.local/bin"
+  sb_eq "with the npm program first, typing skillbox starts it" "$(qs skillbox)" "npm skillbox"
+  sb_fails "strict doctor blocks while the npm program comes first" qs "$HOME_QS/.local/bin/skillbox" doctor --strict
+  sb_contains "and names it" "$(qs "$HOME_QS/.local/bin/skillbox" doctor --strict)" "$SB_TMP/npm-bin/skillbox"
+  QS_PATH="$HOME_QS/.local/bin:$SB_TMP/npm-bin"
+  sb_ok "strict doctor passes once ours comes first" qs skillbox doctor --strict
 else
-  printf '  SKIP pip/setuptools wheel smoke (setuptools not installed in local python)\n'
+  _sb_fail "package does not install (this test needs a network connection or a local setuptools)"
+  tail -20 "$PIP_LOG"
 fi
 
 sb_report

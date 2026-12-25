@@ -5,18 +5,22 @@ One SKILL.md folder, symlink-fanned into every runtime so every tool reads the s
 
 Commands:
   skillbox init [--dry-run] [--force] [--json] [--source PATH]
-                                     detect installed agent roots and write ~/.skillbox/skills.toml
+                                     detect installed agent roots, create their missing skills
+                                     folders and write ~/.skillbox/skills.toml
   skillbox status [--json]           read-only summary of roots, sources, skill count, and parity health
   skillbox list                      installed skills with their resolved source
   skillbox new <name> [--repo ID]    scaffold a new skill (default: your own repo) and link it everywhere
   skillbox add <name> [--source ID]  symlink an existing source skill into every runtime root
-  skillbox rm <name>                 unlink named runtime-slot symlinks (source folder untouched)
+  skillbox rm <name>                 unlink it from every runtime (source folder untouched); the next
+                                     sync links it again unless its source excludes it
   skillbox retire <name> --source ID safely park globally or host-excluded mounts; refuses foreign or replacement mounts
   skillbox promote <name> --to ID    move the skill to another source repo (reversible) and relink
   skillbox promote <name> --to org   emit a plugin manifest + print the DRAFT marketplace PR (never sends)
-  skillbox source add <id> <path>    add a local source repo (e.g. a teammate's clone); `source rm <id>` reverses
+  skillbox source add <id> <path> [--priority N]
+                                     add a local source repo (e.g. a teammate's clone); the next sync
+                                     links its skills; `source rm <id>` reverses
   skillbox source rm <id>            remove a source block from the manifest (leaves mounts untouched)
-  skillbox diff <name>               the skill's uncommitted git diff (if its source repo has a .git)
+  skillbox diff <name>               the skill's uncommitted git diff, new files included
   skillbox log <name>                the skill's commit history (recent versions of the folder)
   skillbox doctor [--json] [--strict] drift/parity + source health; strict refuses informational conflicts
   skillbox scrub [<name>] [--to ID] [--dry-run] [--json]
@@ -36,22 +40,22 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 try:
-    import tomllib  # Python 3.11+ stdlib
+    import tomllib
 except ModuleNotFoundError:
-    try:
-        import tomli as tomllib  # older Python: `pip install tomli`
-    except ModuleNotFoundError:
-        tomllib = None
+    sys.exit("skillbox needs Python 3.11 or newer; this is Python "
+             + ".".join(map(str, sys.version_info[:3])))
 
 # Single source of truth for the public release identity (`skillbox --version`).
 VERSION = "1.1.1"
@@ -107,13 +111,6 @@ def require_name(name):
     return name
 
 
-def _load_manifest():
-    if tomllib is None:
-        sys.exit("skillbox needs TOML support: use Python 3.11+ (stdlib tomllib) "
-                 "or `pip install tomli` on older Python.")
-    return tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
-
-
 def _toml_string(s):
     return json.dumps(str(s))
 
@@ -144,7 +141,7 @@ def _atomic_write_text(path, text):
 
 def load():
     try:
-        m = _load_manifest()
+        m = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
         roots = {k: Path(os.path.expanduser(v)) for k, v in m["roots"].items()}
         sources = []
         for sid, s in m.get("sources", {}).items():
@@ -176,7 +173,7 @@ def load():
         global _EXTERNAL, _PRIVATE_SUFFIXES  # validated snapshot per run; never re-read mid-command
         _EXTERNAL = _parse_external(m.get("external", []))
         _PRIVATE_SUFFIXES = _resolve_private_suffixes(m.get("private_suffixes"))
-    except ((tomllib.TOMLDecodeError if tomllib else ValueError), json.JSONDecodeError) as e:
+    except tomllib.TOMLDecodeError as e:
         sys.exit(f"malformed manifest {MANIFEST}: {e}")
     except KeyError:
         sys.exit(f"manifest {MANIFEST} has no [roots] table; see skills.toml.example")
@@ -569,23 +566,35 @@ def source_roots(roots, src):
 
 def checked_source_roots(roots, src, name):
     targets = source_roots(roots, src)
-    unexpected = [f"{host}/{name}" for host, root in roots.items()
+    unexpected = [f"{root / name} ({host})" for host, root in roots.items()
                   if host not in targets and (root / name).is_symlink()]
     if unexpected:
-        sys.exit(f"cannot mount '{name}' from {src['id']}: unexpected non-target "
-                 f"runtime slot(s): {', '.join(unexpected)}; inspect and remove explicitly")
+        sys.exit(f"cannot mount '{name}' from {src['id']}: a link already sits where that source's "
+                 f"hosts setting does not allow one: {', '.join(unexpected)}; inspect and remove explicitly")
     return targets
 
 
 def link_one(roots, name, path, quiet=False):
     """Idempotently symlink name -> absolute source path into every root.
-    Replaces any differing symlink in the configured slot; refuses real files/dirs."""
+    Replaces any differing symlink in the configured slot; refuses real files/dirs.
+
+    Returns (linked, relinked, skipped). `skipped` names every slot left alone and
+    why, so a quiet caller can still report it."""
     linked = relinked = 0
+    skipped = []
     target = str(path)
+
+    def say(line):
+        if not quiet:
+            print(line)
+
+    def skip(rname, why):
+        skipped.append(f"skip {rname}/{name}: {why}")
+        say(skipped[-1])
+
     for rname, root in roots.items():
         if not root.is_dir():
-            if not quiet:
-                print(f"skip {rname}/{name}: runtime root missing ({root}); mkdir it or remove it from [roots]")
+            skip(rname, f"runtime root missing ({root}); mkdir it or remove it from [roots]")
             continue
         dst = root / name
         if dst.is_symlink():
@@ -595,33 +604,27 @@ def link_one(roots, name, path, quiet=False):
                 continue
             state, preserved = _remove_slot_symlink(root, name)
             if state != "removed":
-                if not quiet:
-                    print(f"skip {rname}/{name}: entry changed while relinking; preserved at {preserved}")
+                skip(rname, f"entry changed while relinking; preserved at {preserved}")
                 continue
             try:
                 dst.symlink_to(path)
             except FileExistsError:
-                if not quiet:
-                    print(f"skip {rname}/{name}: entry appeared while relinking")
+                skip(rname, "entry appeared while relinking")
                 continue
             relinked += 1
-            if not quiet:
-                # Show the replaced target to surface an adopted foreign or drifted link.
-                print(f"relinked {rname}/{name}: replaced {cur} -> {path}")
+            # Show the replaced target to surface an adopted foreign or drifted link.
+            say(f"relinked {rname}/{name}: replaced {cur} -> {path}")
         elif dst.exists():
-            if not quiet:
-                print(f"skip {rname}/{name}: real file/dir present (symlinks only are replaceable)")
+            skip(rname, f"{dst} is a real file or folder; only links are replaced")
         else:
             try:
                 dst.symlink_to(path)
             except FileExistsError:
-                if not quiet:
-                    print(f"skip {rname}/{name}: entry appeared while linking")
+                skip(rname, "entry appeared while linking")
                 continue
             linked += 1
-            if not quiet:
-                print(f"linked {rname}/{name} -> {path}")
-    return linked, relinked
+            say(f"linked {rname}/{name} -> {path}")
+    return linked, relinked, skipped
 
 
 def _target_source(link, target, sources):
@@ -940,7 +943,7 @@ def cmd_new(roots, sources, name, repo=None):
     skill_dir.mkdir(parents=True, exist_ok=False)
     (skill_dir / "SKILL.md").write_text(SKILL_TEMPLATE.format(name=name), encoding="utf-8")
     print(f"created {skill_dir}/SKILL.md  (source: {repo})")
-    linked, relinked = link_one(targets, name, skill_dir)
+    linked, relinked, _ = link_one(targets, name, skill_dir)
     print(f"mounted into {linked} runtime root(s)" + (f", relinked {relinked}" if relinked else ""))
 
 
@@ -1133,12 +1136,13 @@ def cmd_promote(roots, sources, name, to_id):
         sys.exit(f"cannot promote: {new_path} already exists")
     _scrub_guard_promote(name, path, src["id"], to_id)
     targets = checked_source_roots(roots, tgt, name)
-    import shutil
     new_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(path), str(new_path))
     print(f"promoted {name}: {src['id']} -> {to_id}")
     _, npath = resolve(name, sources)  # re-resolve winner (precedence may re-pick)
-    link_one(targets, name, npath or new_path, quiet=True)
+    _, _, skipped = link_one(targets, name, npath or new_path, quiet=True)
+    for line in skipped:
+        print(line)
     prune_dangling(roots, sources, quiet=True)
     print(f"relinked {name} -> {npath or new_path}")
     print(f"reverse with: skillbox promote {name} --to {src['id']}")
@@ -1150,12 +1154,12 @@ def cmd_add(roots, sources, skill, prefer=None):
     src, path = resolve(skill, sources, prefer)
     if not src:
         sys.exit(f"not found: {skill}" + (f" in source {prefer}" if prefer else " in any source"))
-    linked, relinked = link_one(checked_source_roots(roots, src, skill), skill, path)
-    if not linked and not relinked:
+    linked, relinked, skipped = link_one(checked_source_roots(roots, src, skill), skill, path)
+    if not linked and not relinked and not skipped:
         print(f"{skill}: already mounted everywhere in its source's target hosts")
 
 
-def cmd_rm(roots, skill):
+def cmd_rm(roots, sources, skill):
     skill = require_name(skill)
     n = 0
     for rname, root in roots.items():
@@ -1169,6 +1173,10 @@ def cmd_rm(roots, skill):
                 print(f"kept {rname}/{skill}: entry changed during removal; preserved at {preserved}")
     if not n:
         print(f"{skill}: no symlinks found in configured runtime slots")
+    providers = [f"[sources.{_toml_key(s['id'])}]" for s in sources if skill in source_skills(s)]
+    if providers and skill not in external_names():
+        print(f"the next `skillbox sync` links {skill} again. To keep it out, add it to exclude "
+              f"under {' and '.join(providers)} in {MANIFEST}")
 
 
 def cmd_retire(roots, sources, skill, source_id):
@@ -1445,9 +1453,22 @@ def cmd_retire(roots, sources, skill, source_id):
           f"outside runtime roots: {archives}")
 
 
+def _git_reason(result, fallback):
+    """The line of a failed Git command that says why, not its closing advice."""
+    lines = (result.stderr or result.stdout).strip().splitlines()
+    return next((line for line in lines if line.startswith(("fatal:", "error:"))),
+                lines[-1] if lines else fallback)
+
+
 def cmd_update(sources, dry):
+    """Pull or preview every Git source. Returns one "folder: reason" per failure."""
     seen_roots = set()
-    failures = 0
+    failures = []
+
+    def failed(src, root, why):
+        print(f"{src['id']}: update failed: {why}")
+        failures.append(f"{root}: {why}")
+
     for src in sources:
         root = git_root(src["path"])
         if not root:
@@ -1472,9 +1493,7 @@ def cmd_update(sources, dry):
                 text=True,
             )
             if fetched.returncode != 0:
-                out = (fetched.stderr or fetched.stdout).strip()
-                print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'git fetch failed'}")
-                failures += 1
+                failed(src, root, _git_reason(fetched, "git fetch failed"))
                 continue
             name = upstream.stdout.strip()
             counts = subprocess.run(["git", "-C", str(root), "rev-list", "--left-right", "--count", "HEAD...@{u}"],
@@ -1482,15 +1501,11 @@ def cmd_update(sources, dry):
             r = subprocess.run(["git", "-C", str(root), "diff", "--stat", "HEAD...@{u}"],
                                capture_output=True, text=True)
             if counts.returncode != 0 or r.returncode != 0 or len(counts.stdout.split()) != 2:
-                out = (r.stderr or counts.stderr).strip()
-                print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'upstream comparison failed'}")
-                failures += 1
+                failed(src, root, _git_reason(r if r.returncode else counts, "upstream comparison failed"))
                 continue
             ahead, behind = (int(value) for value in counts.stdout.split())
             if ahead and behind:
-                print(f"{src['id']}: update failed: {ahead} commit(s) ahead and {behind} behind {name}; "
-                      "cannot fast-forward")
-                failures += 1
+                failed(src, root, f"{ahead} commit(s) ahead and {behind} behind {name}; cannot fast-forward")
             elif behind:
                 print(f"{src['id']}: {behind} commit(s) behind {name}\n{r.stdout.rstrip()}")
             elif ahead:
@@ -1500,43 +1515,48 @@ def cmd_update(sources, dry):
         else:
             r = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"],
                                capture_output=True, text=True)
-            out = (r.stdout or r.stderr).strip()
             if r.returncode != 0:
-                print(f"{src['id']}: update failed: {out.splitlines()[-1] if out else 'git pull failed'}")
-                failures += 1
+                failed(src, root, _git_reason(r, "git pull failed"))
             else:
+                out = (r.stdout or r.stderr).strip()
                 print(f"{src['id']}: {out.splitlines()[-1] if out else 'ok'}")
-    return 1 if failures else 0
+    return failures
 
 
 def cmd_sync(roots, sources, no_pull=False):
-    if not no_pull and cmd_update(sources, dry=False):
-        sys.exit("sync refused: one or more source updates failed")
+    def refuse(why, lines):
+        sys.exit("\n  ".join([f"sync refused, no link was changed: {why}", *lines]))
 
-    def unsafe_source_health():
-        return [
-            (kind, where) for kind, where, _detail in source_git_problems(sources)
-            if kind != "SOURCE-NOT-GIT"
-        ]
+    failures = [] if no_pull else cmd_update(sources, dry=False)
+    if failures:
+        refuse("a source could not be updated", failures)
 
-    source_problems = unsafe_source_health()
-    if source_problems:
-        summary = ", ".join(f"{kind} {where}" for kind, where in source_problems)
-        sys.exit(f"sync refused: source health: {summary}")
+    def check_source_health(why):
+        problems = [f"{kind} {where}: {detail}" for kind, where, detail in source_git_problems(sources)
+                    if kind != "SOURCE-NOT-GIT"]
+        if problems:
+            refuse(why, problems)
+
+    check_source_health("a source is not ready")
     plan, _ = resolve_plan(sources)
     targets = {name: checked_source_roots(roots, src, name)
                for name, (src, _) in plan.items()}
-    source_problems = unsafe_source_health()
-    if source_problems:
-        summary = ", ".join(f"{kind} {where}" for kind, where in source_problems)
-        sys.exit(f"sync refused: source health changed: {summary}")
+    check_source_health("a source changed while planning")
     recovered, recovery_problems = migrate_legacy_recovery_journals(roots)
     if recovery_problems:
         sys.exit("sync refused: legacy recovery journal(s) remain under active runtime root(s): "
                  + "; ".join(recovery_problems))
+    present = {rname for rname, root in roots.items() if root.is_dir()}
+    for rname, root in roots.items():
+        if rname not in present:  # once per folder, not once per skill
+            print(f"skip {rname}: skills folder is missing, nothing was linked there: {root}; "
+                  "create it or remove it from [roots]")
     linked = relinked = 0
     for name, (src, path) in plan.items():
-        added, updated = link_one(targets[name], name, path, quiet=True)
+        slots = {rname: root for rname, root in targets[name].items() if rname in present}
+        added, updated, skipped = link_one(slots, name, path, quiet=True)
+        for line in skipped:
+            print(line)
         linked += added
         relinked += updated
     cleaned = prune_dangling(roots, sources, quiet=True)
@@ -1589,35 +1609,27 @@ def is_installed_skill_link(path):
     return path.is_symlink() and not path.name.startswith(".")
 
 
-def other_skillbox_on_path(path_env=None, me=None):
-    """Return PATH entries named `skillbox` that are not this script.
+def _own_launchers():
+    """Resolved paths that start this copy of Skillbox."""
+    here = Path(__file__).resolve()
+    own = {here, Path(sys.argv[0]).resolve()}
+    # `python -m skillbox` in a virtual environment: pip wrote the launcher beside
+    # the interpreter. Trust that neighbour only when this file is installed in the
+    # same environment. A checkout run by Homebrew's Python also has a neighbour
+    # called `skillbox`, and that one is the npm program.
+    if sys.prefix != sys.base_prefix and here.is_relative_to(Path(sys.prefix).resolve()):
+        own.add((Path(sys.executable).parent / "skillbox").resolve())
+    return own
 
-    Non-blocking doctor signal for the npm/Homebrew name collision: another
-    CLI also called skillbox (no doctor/scrub) can win when PATH order is wrong.
+
+def other_skillbox_on_path():
+    """The program that typing `skillbox` starts, when that is not this one, else None.
+
+    npm and Homebrew also ship a CLI called skillbox (no doctor, no scrub). Only the
+    first match on PATH counts: a later one never runs.
     """
-    me = (me or Path(__file__)).resolve()
-    found = []
-    seen = set()
-    for d in (path_env if path_env is not None else os.environ.get("PATH", "")).split(os.pathsep):
-        if not d:
-            continue
-        cand = Path(d) / "skillbox"
-        try:
-            if not (cand.is_file() or cand.is_symlink()):
-                continue
-            if not os.access(cand, os.X_OK):
-                continue
-            resolved = cand.resolve()
-            if resolved == me:
-                continue
-            key = str(resolved)
-            if key in seen:
-                continue
-            seen.add(key)
-            found.append(str(cand))
-        except OSError:
-            continue
-    return found
+    first = shutil.which("skillbox")
+    return first if first and Path(first).resolve() not in _own_launchers() else None
 
 
 def source_git_problems(sources):
@@ -1627,7 +1639,7 @@ def source_git_problems(sources):
     for src in sources:
         path = src["path"]
         if not path.exists():
-            problems.append(("SOURCE-MISSING", src["id"], str(path)))
+            problems.append(("SOURCE-MISSING", src["id"], f"{path} does not exist"))
             continue
         root = git_root(path)
         if not root:
@@ -1795,11 +1807,12 @@ def doctor_problems(roots, sources):
 def cmd_doctor(roots, sources, as_json=False, strict=False):
     problems, installed, collisions, parity = doctor_problems(roots, sources)
     problems.extend(source_git_problems(sources))
-    for peer in other_skillbox_on_path():
+    peer = other_skillbox_on_path()
+    if peer:
         problems.append((
             "PATH-SHADOW", "skillbox",
-            f"another skillbox on PATH: {peer}; put this tool's dir first "
-            f"(npm/Homebrew name collision)",
+            f"typing skillbox starts another program: {peer}; put this tool's folder "
+            "first on PATH (npm/Homebrew name collision)",
         ))
     blocking_kinds = _STRICT_BLOCKING_DOCTOR_KINDS if strict else _BLOCKING_DOCTOR_KINDS
     blocking = [p for p in problems if p[0] in blocking_kinds]
@@ -1912,8 +1925,8 @@ def _resolve_source_path(path):
 
 def cmd_source_add(name, path, priority=None):
     """Add a local source repo to the manifest (e.g. a teammate's clone). Born
-    LOWEST precedence so it can never shadow your own skills; its skills are NOT
-    auto-mounted, showing as available to install. Reversible via source rm."""
+    LOWEST precedence so it can never shadow your own skills. The next sync links
+    everything in it that no other source provides. Reversible via source rm."""
     require_name(name)
     _, sources = load()
     if any(s["id"] == name for s in sources):
@@ -1930,7 +1943,10 @@ def cmd_source_add(name, path, priority=None):
     _atomic_write_text(MANIFEST, updated)
     n = len(source_skills({"path": resolved, "single_skill": None}))
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
-    print(f"its skills are available to install, not auto-mounted. reverse: skillbox source rm {name}")
+    print("nothing is linked yet: the next `skillbox sync` links every skill in it, except names that "
+          "another source or installer already owns")
+    print(f"to leave some out, first add exclude = [\"skill-name\"] under [sources.{_toml_key(name)}] in {MANIFEST}")
+    print(f"reverse: skillbox source rm {name}")
 
 
 def _matches_source_header(line, name):
@@ -1965,7 +1981,7 @@ def cmd_source_rm(name):
     del lines[start:end]
     _atomic_write_text(MANIFEST, "".join(lines))
     print(f"removed source '{name}' from {MANIFEST}")
-    print("skills it provided stay symlinked until you run `skillbox doctor`/`rm`.")
+    print("its skills stay linked until you run `skillbox rm <name>`; doctor lists them as UNMANAGED.")
 
 
 # ── git view (read-only: per-skill uncommitted diff + version history) ───────
@@ -1982,17 +1998,25 @@ def _skill_git(path):
 
 
 def gitinfo(path, n=25):
-    """Read-only git view of a skill folder: uncommitted diff vs HEAD + recent
-    history touching the folder. Returns {git, diff, clean, log:[{hash,date,subj}],
-    repo}. NEVER writes (only `git diff` / `git log`)."""
+    """Read-only git view of a skill folder: uncommitted diff vs HEAD (new files
+    included) + recent history touching the folder. Returns {git, diff, clean,
+    log:[{hash,date,subj}], repo}. NEVER writes, not even the Git index."""
     root, rel = _skill_git(path)
     if not root:
         return {"git": False, "diff": "", "clean": True, "log": [], "repo": ""}
 
     def g(*a):
-        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True).stdout
+        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, errors="replace").stdout
 
-    diff = g("diff", "HEAD", "--", rel).rstrip()
+    # Before the first commit there is no HEAD: compare with Git's empty tree instead.
+    base = (g("rev-parse", "--verify", "--quiet", "HEAD")
+            or g("hash-object", "-t", "tree", os.devnull)).strip()
+    diff = g("diff", base, "--", rel)
+    # `git diff` leaves out files that were never added, which is all of a new skill.
+    for new_file in g("ls-files", "--others", "--exclude-standard", "-z", "--", rel).split("\0"):
+        if new_file:
+            diff += g("diff", "--no-index", "--", os.devnull, new_file)
+    diff = diff.rstrip()
     log = []
     for line in g("log", f"-{n}", "--format=%h%x09%ad%x09%s", "--date=short", "--", rel).splitlines():
         parts = line.split("\t", 2)
@@ -2030,66 +2054,47 @@ def cmd_log(sources, name):
             print(f"{c['hash']} {c['date']} {c['subj']}")
 
 
-def _dispatch_command(args, roots, sources):
+def _dispatch_command(command, words, options, roots, sources):
     """Run one already-parsed command against one manifest snapshot."""
-    cmd = args[0]
-
-    def opt(flag):
-        if flag not in args:
-            return None
-        i = args.index(flag) + 1
-        if i >= len(args) or args[i].startswith("--"):
-            sys.exit(f"{flag} needs a value")
-        return args[i]
-
-    if cmd == "list":
+    as_json = "--json" in options
+    dry_run = "--dry-run" in options
+    if command == "list":
         cmd_list(roots, sources)
-    elif cmd == "new" and len(args) >= 2:
-        cmd_new(roots, sources, args[1], opt("--repo"))
-    elif cmd == "add" and len(args) >= 2:
-        cmd_add(roots, sources, args[1], opt("--source"))
-    elif cmd == "rm" and len(args) >= 2:
-        cmd_rm(roots, args[1])
-    elif cmd == "retire" and len(args) >= 2:
-        cmd_retire(roots, sources, args[1], opt("--source"))
-    elif cmd == "promote" and len(args) >= 2:
-        cmd_promote(roots, sources, args[1], opt("--to"))
-    elif cmd == "source" and args[1:2] == ["add"] and len(args) >= 4:
-        p = opt("--priority")
+    elif command == "new":
+        cmd_new(roots, sources, *words, options.get("--repo"))
+    elif command == "add":
+        cmd_add(roots, sources, *words, options.get("--source"))
+    elif command == "rm":
+        cmd_rm(roots, sources, *words)
+    elif command == "retire":
+        cmd_retire(roots, sources, *words, options.get("--source"))
+    elif command == "promote":
+        cmd_promote(roots, sources, *words, options.get("--to"))
+    elif command == "source add":
+        p = options.get("--priority")
         try:
             priority = int(p) if p else None
         except ValueError:
             sys.exit(f"--priority needs an integer, got {p!r}")
-        cmd_source_add(args[2], args[3], priority)
-    elif cmd == "source" and args[1:2] == ["rm"] and len(args) >= 3:
-        cmd_source_rm(args[2])
-    elif cmd == "diff" and len(args) >= 2:
-        cmd_diff(sources, args[1])
-    elif cmd == "log" and len(args) >= 2:
-        cmd_log(sources, args[1])
-    elif cmd == "scrub":
-        scrub_name = args[1] if len(args) >= 2 and not args[1].startswith("--") else None
-        sys.exit(cmd_scrub(sources, scrub_name, opt("--to"), dry_run="--dry-run" in args,
-                           as_json="--json" in args))
-    elif cmd == "doctor" and len(args) >= 2 and args[1] == "scrub":
-        scrub_name = args[2] if len(args) >= 3 and not args[2].startswith("--") else None
-        sys.exit(cmd_scrub(sources, scrub_name, opt("--to"), dry_run="--dry-run" in args,
-                           as_json="--json" in args))
-    elif cmd in ("doctor", "audit"):
-        sys.exit(cmd_doctor(
-            roots,
-            sources,
-            as_json="--json" in args,
-            strict="--strict" in args,
-        ))
-    elif cmd == "status":
-        sys.exit(cmd_status(roots, sources, as_json="--json" in args))
-    elif cmd == "sync":
-        cmd_sync(roots, sources, no_pull="--no-pull" in args)
-    elif cmd == "update":
-        sys.exit(cmd_update(sources, "--dry-run" in args))
+        cmd_source_add(*words, priority)
+    elif command == "source rm":
+        cmd_source_rm(*words)
+    elif command == "diff":
+        cmd_diff(sources, *words)
+    elif command == "log":
+        cmd_log(sources, *words)
+    elif command == "scrub":
+        sys.exit(cmd_scrub(sources, *words, to_id=options.get("--to"), dry_run=dry_run, as_json=as_json))
+    elif command == "doctor":
+        sys.exit(cmd_doctor(roots, sources, as_json=as_json, strict="--strict" in options))
+    elif command == "status":
+        sys.exit(cmd_status(roots, sources, as_json=as_json))
+    elif command == "sync":
+        cmd_sync(roots, sources, no_pull="--no-pull" in options)
+    elif command == "update":
+        sys.exit(1 if cmd_update(sources, dry_run) else 0)
     else:
-        sys.exit(f"unknown or incomplete command: {' '.join(args)!r}\n{__doc__}")
+        raise AssertionError(f"{command} is in _COMMANDS but has no handler")
 
 
 _KNOWN_HOSTS = (
@@ -2140,28 +2145,58 @@ def _render_init_toml(roots, source_path):
     return "\n".join(lines)
 
 
+def _init_refusal(force):
+    """Why init must not write the manifest, or None. Asked again under the lock."""
+    if MANIFEST.is_symlink() and not MANIFEST.exists():
+        return (f"manifest already exists at {MANIFEST}, but it is a link to a missing file "
+                f"({os.readlink(MANIFEST)}); fix or remove the link first")
+    if MANIFEST.exists() and not force:
+        return f"manifest already exists at {MANIFEST}; pass --force to overwrite"
+    return None
+
+
+def _keep_manifest_copy():
+    """Copy the current manifest into the state folder, never over an older copy.
+    Only the owner can read the copy, like the manifest `_atomic_write_text` makes."""
+    old = MANIFEST.read_bytes()
+    for n in itertools.count(1):
+        copy = CONFIG_DIR / f"{MANIFEST.name}.bak{n}"
+        try:
+            with open(copy, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+                f.write(old)
+            return copy
+        except FileExistsError:
+            continue
+
+
 def cmd_init(dry_run=False, force=False, as_json=False, source=None):
     roots, detected, used_fallback = _detect_hosts()
     if source is not None:
-        if not source.strip():
-            sys.exit("--source needs a non-empty path")
-        source_path = str(Path(os.path.expanduser(source)).resolve(strict=False))
+        given = Path(os.path.expanduser(source)).absolute()
+        # Same rule as `source add`: a repository root stands for its skills/ folder.
+        # Unlike `source add`, an empty or future folder is fine: `new` fills it.
+        fallback = given / "skills" if (given / "skills").is_dir() else given
+        source_path = str(_resolve_source_path(source) or fallback)
     else:
         source_path = "~/src/my-skills/skills"
+    n_skills = len(source_skills({"path": Path(os.path.expanduser(source_path)), "single_skill": None}))
     toml_text = _render_init_toml(roots, source_path)
+    root_paths = [Path(os.path.expanduser(path)) for path in roots.values()]
+    missing_roots = [path for path in root_paths if not path.is_dir()]
     exists = MANIFEST.exists() or MANIFEST.is_symlink()
-    would_write = (not exists) or force
+    refusal = _init_refusal(force)
 
     payload = {
         "manifest": str(MANIFEST),
         "exists": exists,
         "dry_run": dry_run,
         "force": force,
-        "would_write": would_write,
+        "would_write": refusal is None,
         "detected_hosts": detected,
         "used_fallback": used_fallback,
         "roots": roots,
-        "sources": {"personal": {"path": source_path, "priority": 1}},
+        "missing_roots": [str(path) for path in missing_roots],
+        "sources": {"personal": {"path": source_path, "priority": 1, "skills": n_skills}},
     }
 
     if dry_run:
@@ -2170,109 +2205,142 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
             print(json.dumps(payload, indent=2))
         else:
             print(toml_text, end="")
+            # Comments, so that redirected output is still a valid manifest.
+            if refusal:
+                print(f"# init would stop: {refusal}")
+            else:
+                for path in missing_roots:
+                    print(f"# init would also create the missing folder {path}")
+                if exists:
+                    print(f"# init would keep a copy of the current manifest in {CONFIG_DIR}")
         return 0
 
-    if exists and not force:
-        msg = f"manifest already exists at {MANIFEST}; pass --force to overwrite"
+    def refuse(why):
         if as_json:
-            payload["written"] = False
-            payload["error"] = msg
-            print(json.dumps(payload, indent=2))
+            print(json.dumps({**payload, "written": False, "error": why}, indent=2))
             return 1
-        sys.exit(msg)
+        sys.exit(why)
+
+    if refusal:
+        return refuse(refusal)
 
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     with mutation_lock():
-        if (MANIFEST.exists() or MANIFEST.is_symlink()) and not force:
-            msg = f"manifest already exists at {MANIFEST}; pass --force to overwrite"
-            if as_json:
-                payload["written"] = False
-                payload["error"] = msg
-                print(json.dumps(payload, indent=2))
-                return 1
-            sys.exit(msg)
-        _atomic_write_text(MANIFEST, toml_text)
+        refusal = _init_refusal(force)
+        if refusal:
+            return refuse(refusal)
+        # Folders first: if one cannot be made, there is no manifest naming it.
+        for path in missing_roots:
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                return refuse(f"cannot create the skills folder {path}: {error.strerror}; "
+                              "the manifest was not changed")
+        target = MANIFEST.resolve()  # a linked manifest stays a link; the file it names is replaced
+        try:
+            backup = _keep_manifest_copy() if MANIFEST.exists() else None
+            _atomic_write_text(target, toml_text)
+        except OSError as error:
+            return refuse(f"cannot write the manifest {target}: {error.strerror}; it was not changed")
 
     if as_json:
         payload["written"] = True
+        payload["backup"] = str(backup) if backup else None
         print(json.dumps(payload, indent=2))
     else:
+        for path in missing_roots:
+            print(f"created {path}")
+        if backup:
+            print(f"kept the previous manifest at {backup}")
         host_list = ", ".join(roots)
         suffix = " (starter defaults; no agent roots detected)" if used_fallback else ""
-        print(f"wrote {MANIFEST} with hosts: {host_list}{suffix}")
-        print(f"source: personal -> {source_path}")
+        linked_to = f" (a link to {target})" if MANIFEST.is_symlink() else ""
+        print(f"wrote {MANIFEST}{linked_to} with hosts: {host_list}{suffix}")
+        print(f"source: personal -> {source_path} ({n_skills} skills)")
+        if not n_skills:
+            print("no skills there yet: make one with `skillbox new <name>`, or point at another "
+                  "folder with `skillbox init --force --source PATH`")
         print("next: skillbox sync --no-pull && skillbox doctor")
     return 0
 
 
 _MUTATING_COMMANDS = frozenset({
-    "new", "add", "rm", "retire", "promote", "source", "sync", "update",
+    "new", "add", "rm", "retire", "promote", "source add", "source rm", "sync", "update",
 })
 
 _HELP_OPTIONS = frozenset({"--help", "-h"})
 
-# Manual dispatch must still have an explicit option contract.  Validate it
-# before manifest access or mutation-lock acquisition so a typo can never turn
-# a preview/help request into a real pull, relink, or manifest edit.
-_COMMAND_OPTIONS = {
-    ("init",): {"--dry-run": False, "--force": False, "--json": False, "--source": True},
-    ("list",): {},
-    ("new",): {"--repo": True},
-    ("add",): {"--source": True},
-    ("rm",): {},
-    ("retire",): {"--source": True},
-    ("promote",): {"--to": True},
-    ("source", "add"): {"--priority": True},
-    ("source", "rm"): {},
-    ("diff",): {},
-    ("log",): {},
-    ("scrub",): {"--to": True, "--dry-run": False, "--json": False},
-    ("doctor", "scrub"): {
-        "--to": True, "--dry-run": False, "--json": False,
-    },
-    ("doctor",): {"--json": False, "--strict": False},
-    ("audit",): {"--json": False, "--strict": False},
-    ("status",): {"--json": False},
-    ("sync",): {"--no-pull": False},
-    ("update",): {"--dry-run": False},
+# The whole command line contract: the words each command takes ([optional] in
+# brackets), then its options, True when the option takes a value.
+_COMMANDS = {
+    "init": ((), {"--dry-run": False, "--force": False, "--json": False, "--source": True}),
+    "list": ((), {}),
+    "new": (("<name>",), {"--repo": True}),
+    "add": (("<name>",), {"--source": True}),
+    "rm": (("<name>",), {}),
+    "retire": (("<name>",), {"--source": True}),
+    "promote": (("<name>",), {"--to": True}),
+    "source add": (("<id>", "<path>"), {"--priority": True}),
+    "source rm": (("<id>",), {}),
+    "diff": (("<name>",), {}),
+    "log": (("<name>",), {}),
+    "scrub": (("[<name>]",), {"--to": True, "--dry-run": False, "--json": False}),
+    "doctor": ((), {"--json": False, "--strict": False}),
+    "status": ((), {"--json": False}),
+    "sync": ((), {"--no-pull": False}),
+    "update": ((), {"--dry-run": False}),
 }
 
 
-def _command_key(args):
-    if args[0] == "source" and len(args) >= 2:
-        return ("source", args[1])
-    if args[0] == "doctor" and args[1:2] == ["scrub"]:
-        return ("doctor", "scrub")
-    return (args[0],)
+def _parse_args(args):
+    """Read the command line once: (command, words, options), or None for help.
 
-
-def _validate_cli_options(args):
-    """Reject unknown flags before any config, lock, source, or mount access."""
-    command = _command_key(args)
-    allowed = _COMMAND_OPTIONS.get(command)
-    if allowed is None:
+    Runs before any manifest, lock, source or mount access and refuses whatever it
+    does not understand, so a typo can never turn a preview into a real pull,
+    relink or manifest edit, and no part of a request is dropped in silence.
+    """
+    command, rest = args[0], args[1:]
+    if command == "source" and rest:
+        if rest[0] in _HELP_OPTIONS:
+            return None
+        command, rest = f"source {rest[0]}", rest[1:]
+    if command not in _COMMANDS:
         sys.exit(f"unknown or incomplete command: {' '.join(args)!r}\n{__doc__}")
+    expected, allowed = _COMMANDS[command]
 
-    i = 1
-    while i < len(args):
-        token = args[i]
+    def refuse(why):
+        usage = [line for line in __doc__.splitlines() if line.startswith(f"  skillbox {command} ")]
+        sys.exit("\n".join([why, "usage:", *usage]))
+
+    words, options, wants_help = [], {}, False
+    tokens = iter(rest)
+    for token in tokens:
         if token in _HELP_OPTIONS:
-            i += 1
-            continue
-        if token in allowed:
-            if not allowed[token]:
-                i += 1
-                continue
-            value_at = i + 1
-            if (value_at >= len(args) or args[value_at].startswith("--")
-                    or args[value_at] in _HELP_OPTIONS):
-                sys.exit(f"{token} needs a value")
-            i += 2
-            continue
-        if token.startswith("-"):
-            sys.exit(f"unknown option for {' '.join(command)}: {token}")
-        i += 1
+            wants_help = True
+        elif token in allowed and allowed[token]:
+            value = next(tokens, "")
+            if not value.strip() or value.startswith("--") or value in _HELP_OPTIONS:
+                refuse(f"{token} needs a value")
+            if token in options:
+                refuse(f"{token} is given twice")
+            options[token] = value
+        elif token in allowed:
+            options[token] = True
+        elif token.startswith("-"):
+            refuse(f"unknown option for {command}: {token}")
+        else:
+            words.append(token)
+    if wants_help:
+        return None
+    if "" in words:
+        refuse(f"empty argument for {command}")
+    if len(words) > len(expected):
+        refuse(f"{command} does not take: {' '.join(words[len(expected):])}")
+    missing = [word for word in expected[len(words):] if not word.startswith("[")]
+    if missing:
+        refuse(f"{command} needs {' '.join(missing)}")
+    return command, words, options
 
 
 def main():
@@ -2291,31 +2359,31 @@ def main():
             sys.exit(f"unknown option for {args[0]}: {args[1]}")
         print(__doc__)
         return
-    _validate_cli_options(args)
-    if any(arg in _HELP_OPTIONS for arg in args[1:]):
+    parsed = _parse_args(args)
+    if parsed is None:
         print(__doc__)
         return
-    if args[0] == "init":
-        src_val = args[args.index("--source") + 1] if "--source" in args else None
+    command, words, options = parsed
+    if command == "init":
         sys.exit(cmd_init(
-            dry_run="--dry-run" in args,
-            force="--force" in args,
-            as_json="--json" in args,
-            source=src_val,
+            dry_run="--dry-run" in options,
+            force="--force" in options,
+            as_json="--json" in options,
+            source=options.get("--source"),
         ))
     if not MANIFEST.exists():
         sys.exit(f"no manifest at {MANIFEST}\n"
                  "create it:  skillbox init\n"
                  f"or copy:    mkdir -p {MANIFEST.parent} && cp skills.toml.example {MANIFEST}\n"
                  "then edit the [sources.*] paths to point at your skill repos.")
-    if args[0] in _MUTATING_COMMANDS:
+    if command in _MUTATING_COMMANDS:
         # Acquire first, then take a fresh snapshot. Otherwise a command that
         # waited behind `retire` could act on the manifest it read beforehand.
         with mutation_lock():
             roots, sources = load()
-            return _dispatch_command(args, roots, sources)
+            return _dispatch_command(command, words, options, roots, sources)
     roots, sources = load()
-    return _dispatch_command(args, roots, sources)
+    return _dispatch_command(command, words, options, roots, sources)
 
 
 if __name__ == "__main__":
