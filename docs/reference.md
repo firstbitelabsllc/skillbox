@@ -69,7 +69,7 @@ Before `sync` migrates recovery journals, relinks, or prunes, it checks every de
 | `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |
 | `SOURCE-DETACHED` | Informational | Blocking | Git source is on a detached `HEAD` |
 | `SOURCE-WORKTREE` | Informational | Blocking | Git source is a linked worktree rather than a normal clone |
-| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Git branch has no tracking upstream configured |
+| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Git branch has no tracking upstream configured. `sync --no-pull` still links a clean local clone; `sync` with pull and `doctor --strict` refuse it |
 | `SOURCE-AHEAD` | Informational | Blocking | Local branch has unpushed commits ahead of upstream |
 | `SOURCE-BEHIND` | Informational | Blocking | Local branch is behind its upstream ref |
 | `SOURCE-DIVERGED` | Informational | Blocking | Local branch is both ahead of and behind upstream |

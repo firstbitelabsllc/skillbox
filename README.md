@@ -102,6 +102,8 @@ skillbox init --dry-run                       # preview detected hosts and manif
 skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
 ```
 
+`--source` must be a Git folder with the skills committed. A local clone with no remote still links under `sync --no-pull`. `doctor --strict` expects a branch that tracks an upstream and has nothing uncommitted.
+
 ### 3. Link and verify parity
 
 ```sh

@@ -806,6 +806,40 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         self.assertEqual(doc["problems"], [])
         self.assertLess(elapsed, 10.0, f"150x6 sync+status+strict doctor took {elapsed:.2f}s")
 
+    def test_sync_no_pull_links_local_git_source_without_upstream(self) -> None:
+        source = self.root / "local-skills"
+        skills = source / "skills"
+        _write_skill(skills, "hello")
+        _git(source, "init", "-q", "-b", "main")
+        _git(source, "add", "-A")
+        _git(source, "commit", "-q", "-m", "seed")
+
+        for relative in (".claude/skills", ".agents/skills", ".cursor/skills"):
+            (self.home / relative).mkdir(parents=True)
+
+        init_res = self.run_cli("init", "--source", str(skills))
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        self.assertIn("no Git upstream", init_res.stdout)
+
+        refused = self.run_cli("sync")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("SOURCE-NO-UPSTREAM", refused.stderr + refused.stdout)
+
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr + sync_res.stdout)
+        self.assertIn("linked=3", sync_res.stdout)
+        link = self.home / ".claude" / "skills" / "hello"
+        self.assertTrue(link.is_symlink(), link)
+        self.assertTrue((link / "SKILL.md").samefile(skills / "hello" / "SKILL.md"))
+
+        status_res = self.run_cli("status")
+        self.assertEqual(status_res.returncode, 0, status_res.stderr)
+        self.assertIn("skills:   1 installed", status_res.stdout)
+
+        strict = self.run_cli("doctor", "--strict")
+        self.assertNotEqual(strict.returncode, 0, strict.stdout)
+        self.assertIn("SOURCE-NO-UPSTREAM", strict.stdout)
+
     def test_examples_demo_end_to_end(self) -> None:
         res = subprocess.run(
             [sys.executable, str(REPO_ROOT / "examples" / "demo.py")],
