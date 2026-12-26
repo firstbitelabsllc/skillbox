@@ -202,6 +202,140 @@ class TestIdentityAndFailClosedCLI(SkillboxTestCase):
             res = self.run_cli("list")
             self.assertNotEqual(res.returncode, 0, f"{label} should fail closed")
 
+    def test_single_skill_and_relative_roots_fail_closed_before_disk_writes(self) -> None:
+        roots_dir = self.root / "roots"
+        r_claude = roots_dir / "claude"
+        r_claude.mkdir(parents=True)
+        solo = self.root / "solo-skill"
+        solo.mkdir()
+        (solo / "SKILL.md").write_text("---\nname: solo\ndescription: test\n---\n# solo\n", encoding="utf-8")
+
+        # single_skill traversal must fail before sync can write outside runtime root
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.evil]\npath = {json.dumps(str(solo))}\n"
+            "priority = 1\nsingle_skill = '../escaped-slot'\n"
+        )
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(sync_res.returncode, 0, "traversal single_skill unexpectedly succeeded")
+        self.assertIn("invalid skill name", sync_res.stderr)
+        self.assertFalse((roots_dir / "escaped-slot").exists())
+        self.assertFalse((roots_dir / "escaped-slot").is_symlink())
+
+        # Empty, absolute, spaced, and non-string single_skill values must all fail closed
+        bad_single_skills = [
+            ("empty", "''"),
+            ("absolute", "'/etc/passwd'"),
+            ("spaces", "'bad name'"),
+            ("int", "123"),
+            ("bool", "true"),
+        ]
+        for label, raw_val in bad_single_skills:
+            self.write_manifest(
+                f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+                f"[sources.evil]\npath = {json.dumps(str(solo))}\n"
+                f"priority = 1\nsingle_skill = {raw_val}\n"
+            )
+            res = self.run_cli("list")
+            self.assertNotEqual(res.returncode, 0, f"single_skill {label} should fail closed")
+
+        # Direct source_skills helper must also enforce require_name on single_skill
+        mod = _load_skillbox_module()
+        with self.assertRaises(SystemExit):
+            mod.source_skills({"path": solo, "single_skill": "../escaped-slot"})
+
+        # Relative [roots] paths must fail closed
+        for label, raw_root in (("relative", "'rel/claude'"), ("dotdot", "'../escaped-root'")):
+            self.write_manifest(
+                f"[roots]\nclaude = {raw_root}\n\n"
+                f"[sources.ok]\npath = {json.dumps(str(solo))}\npriority = 1\nsingle_skill = 'solo'\n"
+            )
+            res = self.run_cli("list")
+            self.assertNotEqual(res.returncode, 0, f"relative root {label} should fail closed")
+            self.assertIn("relative path", res.stderr)
+
+    def test_source_skills_rejects_invalid_directory_names(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        src = self.root / "plain-source"
+        _write_skill(src, "good-skill")
+        # Non-skill folder with spaces (no SKILL.md) must be ignored cleanly
+        (src / "my notes").mkdir()
+        (src / "my notes" / "README.md").write_text("notes\n", encoding="utf-8")
+
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.plain]\npath = {json.dumps(str(src))}\npriority = 1\n"
+        )
+        ok = self.run_cli("sync", "--no-pull")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue((r_claude / "good-skill").is_symlink())
+
+        # Any folder containing SKILL.md with an invalid skill name must fail closed before mounting
+        for bad_name in ("bad name", "-leading-dash", "foo..bar", "x" * 65):
+            bad_src = self.root / f"bad-src-{abs(hash(bad_name))}"
+            _write_skill(bad_src, "clean-peer")
+            _write_skill(bad_src, bad_name)
+            bad_root = self.root / f"bad-root-{abs(hash(bad_name))}"
+            bad_root.mkdir()
+            self.write_manifest(
+                f"[roots]\nclaude = {json.dumps(str(bad_root))}\n\n"
+                f"[sources.bad]\npath = {json.dumps(str(bad_src))}\npriority = 1\n"
+            )
+            res = self.run_cli("sync", "--no-pull")
+            self.assertNotEqual(res.returncode, 0, f"invalid dir {bad_name!r} should fail closed")
+            self.assertIn("invalid skill name", res.stderr)
+            self.assertEqual(list(bad_root.iterdir()), [], f"nothing should mount when {bad_name!r} fails")
+
+    def test_case_insensitive_collisions_shadow_without_clobbering_priority(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_codex = self.root / "roots" / "codex"
+        r_claude.mkdir(parents=True)
+        r_codex.mkdir(parents=True)
+
+        hi_src = self.root / "hi-src"
+        lo_src = self.root / "lo-src"
+        other_src = self.root / "other-src"
+        hi_skill = _write_skill(hi_src, "MySkill", "from high priority")
+        _write_skill(lo_src, "myskill", "from low priority")
+        _write_skill(lo_src, "myexternal", "should not override external")
+        other_src.mkdir()
+
+        self.write_manifest(
+            "external = ['MyExternal']\n\n"
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.hi]\npath = {json.dumps(str(hi_src))}\npriority = 1\n\n"
+            f"[sources.lo]\npath = {json.dumps(str(lo_src))}\npriority = 10\n\n"
+            f"[sources.other]\npath = {json.dumps(str(other_src))}\npriority = 20\n"
+        )
+
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        self.assertIn("1 skills resolved", sync_res.stdout)
+
+        # Winning high-priority target must stay mounted without being clobbered by lower-priority myskill
+        for root in (r_claude, r_codex):
+            entries = [p.name for p in root.iterdir()]
+            self.assertEqual(entries, ["MySkill"])
+            self.assertEqual(os.readlink(root / "MySkill"), str(hi_skill))
+
+        # Non-strict doctor must be clean (0 blocking, 0 DRIFTED) while surfacing SHADOWED
+        doc_res = self.run_cli("doctor", "--json")
+        self.assertEqual(doc_res.returncode, 0, doc_res.stdout)
+        doc = json.loads(doc_res.stdout)
+        self.assertEqual(doc["blocking"], 0, doc["problems"])
+        kinds = {p["kind"] for p in doc["problems"]}
+        self.assertNotIn("DRIFTED", kinds)
+        shadowed = [p for p in doc["problems"] if p["kind"] == "SHADOWED"]
+        self.assertEqual(len(shadowed), 1, doc["problems"])
+        self.assertEqual(shadowed[0]["where"], "MySkill")
+        self.assertIn("hi wins; shadowed: ['lo']", shadowed[0]["detail"])
+
+        # Promoting the lower-priority mixed-case shadow must also be refused
+        promo = self.run_cli("promote", "myskill", "--to", "other")
+        self.assertNotEqual(promo.returncode, 0)
+        self.assertIn("shadowed across sources", promo.stderr)
+
 
 class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
     def _setup_two_repos(self) -> tuple[Path, Path, Path, Path]:
