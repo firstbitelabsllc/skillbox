@@ -69,7 +69,7 @@ Before `sync` migrates recovery journals, relinks, or prunes, it checks every de
 | `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |
 | `SOURCE-DETACHED` | Informational | Blocking | Git source is on a detached `HEAD` |
 | `SOURCE-WORKTREE` | Informational | Blocking | Git source is a linked worktree rather than a normal clone |
-| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Upstream is absent or cannot be compared. Only a clean branch with no upstream configured may link under `sync --no-pull`. Pull sync and strict doctor require a working upstream |
+| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Upstream is absent or cannot be compared. Only a committed branch with a clean, readable status and neither `branch.<name>.remote` nor `branch.<name>.merge` configured can use the local exception under `sync --no-pull`. Pull sync and strict doctor require a working upstream |
 | `SOURCE-AHEAD` | Informational | Blocking | Local branch has unpushed commits ahead of upstream |
 | `SOURCE-BEHIND` | Informational | Blocking | Local branch is behind its upstream ref |
 | `SOURCE-DIVERGED` | Informational | Blocking | Local branch is both ahead of and behind upstream |

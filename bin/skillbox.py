@@ -1649,7 +1649,7 @@ def source_git_problems(sources, *, allow_local=False):
                 text=True,
             )
 
-        branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+        branch = git("symbolic-ref", "--quiet", "HEAD")
         if branch.returncode != 0 or not branch.stdout.strip():
             head = git("rev-parse", "--short", "HEAD").stdout.strip() or "unknown"
             problems.append((
@@ -1688,12 +1688,17 @@ def source_git_problems(sources, *, allow_local=False):
 
         upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
         if upstream.returncode != 0:
-            # A missing tracking ref or remote is different from an intentionally
-            # local branch. A missing config key has exit 1. Other errors block.
-            if allow_local and status.returncode == 0 and branch.returncode == 0:
-                name = branch.stdout.strip()
-                merge = git("config", "--get", f"branch.{name}.merge")
-                if merge.returncode == 1 and git("rev-parse", "--verify", "HEAD^{commit}").returncode == 0:
+            # A missing tracking ref is different from a local-only branch.
+            # Git exits 1 for an unset key. Incomplete reads must not permit writes.
+            ref = branch.stdout.strip()
+            if (allow_local and branch.returncode == 0 and ref.startswith("refs/heads/")
+                    and status.returncode == 0 and not status.stderr.strip()):
+                name = ref.removeprefix("refs/heads/")
+                unconfigured = all(
+                    git("config", "--get", f"branch.{name}.{key}").returncode == 1
+                    for key in ("merge", "remote")
+                )
+                if unconfigured and git("rev-parse", "--verify", "HEAD^{commit}").returncode == 0:
                     continue
             problems.append((
                 "SOURCE-NO-UPSTREAM",
