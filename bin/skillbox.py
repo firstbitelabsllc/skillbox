@@ -1514,9 +1514,14 @@ def cmd_sync(roots, sources, no_pull=False):
         sys.exit("sync refused: one or more source updates failed")
 
     def unsafe_source_health():
+        # A clean local Git folder with no remote is enough to link skills.
+        # Pulling still needs an upstream; doctor --strict still reports the gap.
+        skip = {"SOURCE-NOT-GIT"}
+        if no_pull:
+            skip.add("SOURCE-NO-UPSTREAM")
         return [
             (kind, where) for kind, where, _detail in source_git_problems(sources)
-            if kind != "SOURCE-NOT-GIT"
+            if kind not in skip
         ]
 
     source_problems = unsafe_source_health()
@@ -2343,6 +2348,19 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
         suffix = " (starter defaults; no agent roots detected)" if used_fallback else ""
         print(f"wrote {MANIFEST} with hosts: {host_list}{suffix}")
         print(f"source: personal -> {source_path}")
+        source_root = Path(source_path)
+        git_dir = source_root if (source_root / ".git").exists() else source_root.parent
+        if (git_dir / ".git").exists() or (git_dir / ".git").is_file():
+            upstream = subprocess.run(
+                ["git", "-C", str(git_dir), "rev-parse", "--abbrev-ref",
+                 "--symbolic-full-name", "@{u}"],
+                capture_output=True,
+                text=True,
+            )
+            if upstream.returncode != 0:
+                print("note: this source has no Git upstream; "
+                      "skillbox sync --no-pull can still link it, "
+                      "and skillbox doctor --strict will ask for a remote")
         print("next: skillbox sync --no-pull && skillbox doctor")
     return 0
 
