@@ -17,26 +17,6 @@ from pathlib import Path
 LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "skillbox.py"
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            "user.name=Skillbox Demo",
-            "-c",
-            "user.email=demo@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            *args,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
 def main() -> int:
     if sys.version_info < (3, 11):
         sys.exit("This demo requires Python 3.11 or later.")
@@ -51,21 +31,31 @@ def main() -> int:
         source_skills = source_repo / "skills"
         source_skills.mkdir(parents=True)
 
-        has_git = shutil.which("git") is not None
-        if has_git:
-            bare_remote = root / "origin.git"
+        # A demo launched from a Git hook can inherit another checkout's index.
+        # Give both Git and Skillbox the same, isolated environment.
+        env = {
+            "HOME": str(root),
+            "PATH": os.defpath,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "SKILLBOX_MANIFEST": str(root / "skills.toml"),
+            "SKILLBOX_STATE_DIR": str(root / "state"),
+        }
+        if not shutil.which("git", path=env["PATH"]):
+            sys.exit("This demo requires Git on the system path.")
+
+        def git(*args: str) -> None:
             subprocess.run(
-                ["git", "init", "--bare", "-q", str(bare_remote)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                ["git", "-c", "user.name=Skillbox Demo", "-c", "user.email=demo@example.com", *args],
+                cwd=source_repo, env=env, check=True, stdout=subprocess.DEVNULL,
             )
-            _git(source_repo, "init", "-q", "-b", "main")
-            (source_repo / "README.md").write_text("# Demo skills\n", encoding="utf-8")
-            _git(source_repo, "add", "README.md")
-            _git(source_repo, "commit", "-q", "-m", "init demo skills repo")
-            _git(source_repo, "remote", "add", "origin", str(bare_remote))
-            _git(source_repo, "push", "-q", "-u", "origin", "main")
+
+        source_file = source_skills / "hello" / "SKILL.md"
+        source_file.parent.mkdir()
+        source_file.write_text("---\nname: hello\ndescription: Greet a developer\n---\n# Hello\n", encoding="utf-8")
+        git("init", "-q", "-b", "main")
+        git("add", "skills")
+        git("commit", "-q", "-m", "add hello skill")
 
         manifest = root / "skills.toml"
         manifest.write_text(
@@ -78,13 +68,6 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        # Isolate PATH to standard system bins so another installed `skillbox` cannot shadow this run.
-        env = {
-            **os.environ,
-            "SKILLBOX_MANIFEST": str(manifest),
-            "SKILLBOX_STATE_DIR": str(root / "state"),
-            "PATH": "/usr/bin:/bin",
-        }
         (root / "state").mkdir(mode=0o700)
 
         def run(*args: str) -> None:
@@ -92,14 +75,13 @@ def main() -> int:
             subprocess.run([sys.executable, str(LAUNCHER), *args], env=env, check=True)
 
         print("One Git-backed skill folder. Three isolated agent roots.", flush=True)
-        run("new", "hello", "--repo", "demo")
+        run("sync", "--no-pull")
         run("status")
 
-        source_file = source_skills / "hello" / "SKILL.md"
         for name, folder in roots.items():
             link = folder / "hello"
-            assert link.is_symlink(), f"{name} did not receive a symlink"
-            assert (link / "SKILL.md").samefile(source_file), f"{name} reads a different inode"
+            if not link.is_symlink() or not (link / "SKILL.md").samefile(source_file):
+                sys.exit(f"{name} does not link to the source skill.")
 
         source_file.write_text(
             source_file.read_text(encoding="utf-8")
@@ -107,17 +89,18 @@ def main() -> int:
             encoding="utf-8",
         )
         for name, folder in roots.items():
-            assert "Always explain" in (folder / "hello" / "SKILL.md").read_text(encoding="utf-8"), name
-        print("\nEdited source/hello/SKILL.md once. All 3 runtimes read the exact same inode.", flush=True)
+            if "Always explain" not in (folder / "hello" / "SKILL.md").read_text(encoding="utf-8"):
+                sys.exit(f"{name} did not see the edit.")
+        print("\nEdited hello/SKILL.md once. All 3 links point to the same file.", flush=True)
 
-        if has_git:
-            _git(source_repo, "add", "-A")
-            _git(source_repo, "commit", "-q", "-m", "add hello skill")
-            _git(source_repo, "push", "-q")
-            run("log", "hello")
-            run("doctor", "--strict")
-        else:
-            run("doctor")
+        bare_remote = root / "origin.git"
+        git("init", "--bare", "-q", str(bare_remote))
+        git("add", "-A")
+        git("commit", "-q", "-m", "edit hello skill")
+        git("remote", "add", "origin", str(bare_remote))
+        git("push", "-q", "-u", "origin", "main")
+        run("log", "hello")
+        run("doctor", "--strict")
 
         print("\nDemo passed. Temporary workspace removed on exit.", flush=True)
     return 0
