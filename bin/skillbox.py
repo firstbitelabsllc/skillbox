@@ -1514,14 +1514,9 @@ def cmd_sync(roots, sources, no_pull=False):
         sys.exit("sync refused: one or more source updates failed")
 
     def unsafe_source_health():
-        # A clean local Git folder with no remote is enough to link skills.
-        # Pulling still needs an upstream; doctor --strict still reports the gap.
-        skip = {"SOURCE-NOT-GIT"}
-        if no_pull:
-            skip.add("SOURCE-NO-UPSTREAM")
         return [
-            (kind, where) for kind, where, _detail in source_git_problems(sources)
-            if kind not in skip
+            (kind, where) for kind, where, _detail in source_git_problems(sources, allow_local=no_pull)
+            if kind != "SOURCE-NOT-GIT"
         ]
 
     source_problems = unsafe_source_health()
@@ -1625,7 +1620,7 @@ def other_skillbox_on_path(path_env=None, me=None):
     return found
 
 
-def source_git_problems(sources):
+def source_git_problems(sources, *, allow_local=False):
     """Return configured Git-source defects observable without network access."""
     problems = []
     seen = set()
@@ -1654,7 +1649,7 @@ def source_git_problems(sources):
                 text=True,
             )
 
-        branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+        branch = git("symbolic-ref", "--quiet", "HEAD")
         if branch.returncode != 0 or not branch.stdout.strip():
             head = git("rev-parse", "--short", "HEAD").stdout.strip() or "unknown"
             problems.append((
@@ -1693,10 +1688,22 @@ def source_git_problems(sources):
 
         upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
         if upstream.returncode != 0:
+            # A missing tracking ref is different from a local-only branch.
+            # Git exits 1 for an unset key. Incomplete reads must not permit writes.
+            ref = branch.stdout.strip()
+            if (allow_local and branch.returncode == 0 and ref.startswith("refs/heads/")
+                    and status.returncode == 0 and not status.stderr.strip()):
+                name = ref.removeprefix("refs/heads/")
+                unconfigured = all(
+                    git("config", "--get", f"branch.{name}.{key}").returncode == 1
+                    for key in ("merge", "remote")
+                )
+                if unconfigured and git("rev-parse", "--verify", "HEAD^{commit}").returncode == 0:
+                    continue
             problems.append((
                 "SOURCE-NO-UPSTREAM",
                 src["id"],
-                f"{root} has no configured upstream",
+                f"{root} has no usable upstream",
             ))
             continue
         counts = git("rev-list", "--left-right", "--count", "HEAD...@{u}")
@@ -2348,19 +2355,8 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
         suffix = " (starter defaults; no agent roots detected)" if used_fallback else ""
         print(f"wrote {MANIFEST} with hosts: {host_list}{suffix}")
         print(f"source: personal -> {source_path}")
-        source_root = Path(source_path)
-        git_dir = source_root if (source_root / ".git").exists() else source_root.parent
-        if (git_dir / ".git").exists() or (git_dir / ".git").is_file():
-            upstream = subprocess.run(
-                ["git", "-C", str(git_dir), "rev-parse", "--abbrev-ref",
-                 "--symbolic-full-name", "@{u}"],
-                capture_output=True,
-                text=True,
-            )
-            if upstream.returncode != 0:
-                print("note: this source has no Git upstream; "
-                      "skillbox sync --no-pull can still link it, "
-                      "and skillbox doctor --strict will ask for a remote")
+        print("A clean local branch with no Git upstream works with sync --no-pull. "
+              "For doctor --strict, set a tracking branch.")
         print("next: skillbox sync --no-pull && skillbox doctor")
     return 0
 
