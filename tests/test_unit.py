@@ -167,6 +167,12 @@ class TestIdentityAndFailClosedCLI(SkillboxTestCase):
             res = self.run_cli(*bad_args, manifest=missing)
             self.assertNotEqual(res.returncode, 0, f"{bad_args} unexpectedly succeeded")
 
+    def test_init_source_distinguishes_short_options_from_explicit_paths(self) -> None:
+        mod = _load_skillbox_module()
+        with self.assertRaisesRegex(SystemExit, "--source needs a path"):
+            mod._validate_cli_options(["init", "--source", "-n"])
+        mod._validate_cli_options(["init", "--source", "./-n"])
+
     def test_manifest_validation_fails_closed(self) -> None:
         r = self.root / "r"
         r.mkdir()

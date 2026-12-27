@@ -2427,6 +2427,8 @@ def _validate_cli_options(args):
             if (value_at >= len(args) or args[value_at].startswith("--")
                     or args[value_at] in _HELP_OPTIONS):
                 sys.exit(f"{token} needs a value")
+            if command == ("init",) and token == "--source" and args[value_at].startswith("-"):
+                sys.exit("--source needs a path (use ./ for a name starting with '-')")
             i += 2
             continue
         if token.startswith("-"):

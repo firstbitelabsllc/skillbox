@@ -82,6 +82,13 @@ assert data["written"] is False
 assert "--force" in data["error"]
 ' "$refuse_json"
 
+# A misplaced short option must not turn into a source path, even with --force.
+mkdir -p "$SB_TMP/refusal-state"
+sb_fails "init refuses a short option as --source" env HOME="$HOME_ALL" SKILLBOX_MANIFEST="$MANIFEST_ALL" \
+  SKILLBOX_STATE_DIR="$SB_TMP/refusal-state" python3 "$SKILLBOX_BIN" init --force --source -n
+sb_eq "invalid source leaves manifest unchanged" "$(cat "$MANIFEST_ALL")" "$before_content"
+sb_ok "invalid source takes no lock" test ! -e "$SB_TMP/refusal-state/.skillbox-mutation.lock"
+
 # --force overwrites with new source
 SRC_TWO="$SB_TMP/src-two/skills"
 mkdir -p "$SRC_TWO"
