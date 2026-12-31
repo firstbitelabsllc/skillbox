@@ -89,10 +89,10 @@ _DEFAULT_PRIVATE_SUFFIXES = ("-private", "-local")
 
 _BLOCKING_DOCTOR_KINDS = {
     "BROKEN", "MISSING", "DRIFTED", "MISSING-ROOT", "PARITY", "OCCUPIED",
-    "LEGACY-RECOVERY",
+    "LEGACY-RECOVERY", "SOURCE-MISSING",
 }
 _STRICT_BLOCKING_DOCTOR_KINDS = _BLOCKING_DOCTOR_KINDS | {
-    "SOURCE-MISSING", "SOURCE-DIRTY", "SOURCE-DETACHED", "SOURCE-WORKTREE",
+    "SOURCE-DIRTY", "SOURCE-DETACHED", "SOURCE-WORKTREE",
     "SOURCE-AHEAD", "SOURCE-BEHIND", "SOURCE-DIVERGED",
     "UNMANAGED", "SHADOWED", "PATH-SHADOW", "SOURCE-NOT-GIT",
     "SOURCE-NO-UPSTREAM",
@@ -1631,7 +1631,7 @@ def source_git_problems(sources):
     seen = set()
     for src in sources:
         path = src["path"]
-        if not path.exists():
+        if not path.is_dir():
             problems.append(("SOURCE-MISSING", src["id"], str(path)))
             continue
         root = git_root(path)
@@ -1835,6 +1835,9 @@ def cmd_doctor(roots, sources, as_json=False, strict=False):
 
 def cmd_status(roots, sources, as_json=False):
     problems, installed, collisions, parity = doctor_problems(roots, sources)
+    missing_sources = [s for s in sources if not s["path"].is_dir()]
+    for s in missing_sources:
+        problems.append(("SOURCE-MISSING", s["id"], str(s["path"])))
     blocking = [p for p in problems if p[0] in _BLOCKING_DOCTOR_KINDS]
     warnings = [p for p in problems if p[0] not in _BLOCKING_DOCTOR_KINDS]
     parity_kinds = {"PARITY", "MISSING", "DRIFTED", "BROKEN", "MISSING-ROOT", "OCCUPIED"}
@@ -1873,6 +1876,7 @@ def cmd_status(roots, sources, as_json=False):
     else:
         root_names = ", ".join(roots.keys()) if roots else "none"
         source_names = ", ".join(s["id"] for s in sources) if sources else "none"
+        missing_note = f"; {len(missing_sources)} missing" if missing_sources else ""
         shadow_note = f" ({len(collisions)} shadow(s))" if collisions else ""
         parity_text = (
             "ok"
@@ -1881,7 +1885,7 @@ def cmd_status(roots, sources, as_json=False):
         )
         print(f"manifest: {MANIFEST}")
         print(f"roots:    {roots_present}/{len(roots)} present ({root_names})")
-        print(f"sources:  {len(sources)} configured ({source_names})")
+        print(f"sources:  {len(sources)} configured ({source_names}){missing_note}")
         print(f"skills:   {len(installed)} installed{shadow_note}")
         print(f"parity:   {parity_text}")
     return 0 if healthy else 1
