@@ -64,7 +64,7 @@ Before `sync` migrates recovery journals, relinks, or prunes, it checks every de
 | `UNMANAGED` | Informational | Blocking | Symlink in a runtime root is not owned by any source or `external` |
 | `SHADOWED` | Informational | Blocking | Multiple sources define the same skill name |
 | `PATH-SHADOW` | Informational | Blocking | Another `skillbox` executable appears on `PATH` |
-| `SOURCE-MISSING` | Informational | Blocking | Configured source path does not exist |
+| `SOURCE-MISSING` | Blocking | Blocking | Configured source path does not exist or is not a directory |
 | `SOURCE-NOT-GIT` | Informational | Blocking | Source path is not inside a Git clone |
 | `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |
 | `SOURCE-DETACHED` | Informational | Blocking | Git source is on a detached `HEAD` |
