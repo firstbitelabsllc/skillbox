@@ -840,13 +840,99 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         self.assertNotEqual(strict.returncode, 0, strict.stdout)
         self.assertIn("SOURCE-NO-UPSTREAM", strict.stdout)
 
+    def test_no_pull_refuses_a_configured_but_missing_tracking_ref(self) -> None:
+        source = self.root / "local-skills"
+        skills = source / "skills"
+        _write_skill(skills, "hello")
+        _init_git_repo_with_upstream(source, self.root / "remote.git")
+        # Keep the branch configuration but point at a branch that is not present.
+        _git(source, "config", "branch.main.merge", "refs/heads/gone")
+        root = self.home / ".claude" / "skills"
+        root.mkdir(parents=True)
+        self.assertEqual(self.run_cli("init", "--source", str(skills)).returncode, 0)
+        for remote in ("origin", "missing-remote"):
+            with self.subTest(remote=remote):
+                _git(source, "config", "branch.main.remote", remote)
+                refused = self.run_cli("sync", "--no-pull")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn("SOURCE-NO-UPSTREAM", refused.stderr)
+                self.assertFalse((root / "hello").is_symlink())
+
+    def test_no_pull_requires_both_tracking_keys_to_be_absent(self) -> None:
+        source = self.root / "local-skills"
+        skills = source / "skills"
+        _write_skill(skills, "hello")
+        _init_git_repo_with_upstream(source, self.root / "remote.git")
+        _git(source, "config", "--unset", "branch.main.merge")
+        root = self.home / ".claude" / "skills"
+        root.mkdir(parents=True)
+        self.assertEqual(self.run_cli("init", "--source", str(skills)).returncode, 0)
+        for remote in ("origin", "missing-remote"):
+            with self.subTest(remote=remote):
+                _git(source, "config", "branch.main.remote", remote)
+                refused = self.run_cli("sync", "--no-pull")
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn("SOURCE-NO-UPSTREAM", refused.stderr)
+                self.assertFalse((root / "hello").is_symlink())
+        # A tag with the same name changes Git's abbreviated spelling of HEAD.
+        _git(source, "tag", "main")
+        refused = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertFalse((root / "hello").is_symlink())
+
+    def test_no_pull_refuses_an_incomplete_status_even_on_exit_zero(self) -> None:
+        source = self.root / "local-skills"
+        skills = source / "skills"
+        _write_skill(skills, "hello")
+        _git(source, "init", "-q", "-b", "main")
+        _git(source, "add", "-A")
+        _git(source, "commit", "-q", "-m", "seed")
+        root = self.home / ".claude" / "skills"
+        root.mkdir(parents=True)
+        self.assertEqual(self.run_cli("init", "--source", str(skills)).returncode, 0)
+        # Git can ignore an unreadable folder, warn on stderr and still exit 0.
+        wrapper = self.root / "git"
+        wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "$3" = status ]; then echo "warning: could not open directory" >&2; fi\n'
+            'exec /usr/bin/git "$@"\n', encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        refused = self.run_cli("sync", "--no-pull", extra_env={"PATH": f"{self.root}:/usr/bin:/bin"})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertFalse((root / "hello").is_symlink())
+
+    def test_no_pull_refuses_dirty_or_unverifiable_local_source(self) -> None:
+        source = self.root / "local-skills"
+        skills = source / "skills"
+        _write_skill(skills, "hello")
+        _git(source, "init", "-q", "-b", "main")
+        _git(source, "add", "-A")
+        _git(source, "commit", "-q", "-m", "seed")
+        root = self.home / ".claude" / "skills"
+        root.mkdir(parents=True)
+        self.assertEqual(self.run_cli("init", "--source", str(skills)).returncode, 0)
+        (source / "draft").write_text("unsaved work", encoding="utf-8")
+        self.assertNotEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        bad_index = self.root / "invalid-index"
+        bad_index.write_bytes(b"not an index")
+        refused = self.run_cli("sync", "--no-pull", extra_env={"GIT_INDEX_FILE": str(bad_index)})
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertFalse((root / "hello").is_symlink())
+
     def test_examples_demo_end_to_end(self) -> None:
+        outer_index = self.root / "outer-index"
+        outer_index.write_bytes(b"caller-owned")
         res = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "examples" / "demo.py")],
+            [sys.executable, "-O", str(REPO_ROOT / "examples" / "demo.py")],
+            env={**os.environ, "GIT_INDEX_FILE": str(outer_index)},
             capture_output=True,
             text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(outer_index.read_bytes(), b"caller-owned")
+        self.assertIn("linked=3", res.stdout)
+        self.assertIn("All 3 links point to the same file.", res.stdout)
         self.assertIn("doctor: clean (1 skills across 3 runtimes)", res.stdout)
         self.assertIn("Demo passed.", res.stdout)
 

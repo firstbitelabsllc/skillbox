@@ -11,9 +11,21 @@
 
 # Skillbox
 
-**One Git-backed skill folder, symlink-fanned into every AI coding-agent runtime.**
+**Edit one local `SKILL.md`. Claude Code, Codex and Cursor all see the same change.**
 
-Skillbox maps priority-ordered local `SKILL.md` repositories into **Claude Code, Codex, Cursor, Antigravity, Grok, and Hermes** through one declarative manifest (`~/.skillbox/skills.toml`). Edit a skill once in Git; every runtime immediately reads the same inode, verified with fail-closed source preflight, kernel no-replace safety, and cross-runtime SHA-256 parity checks.
+Use your agent's marketplace to install published plugins. Use Skillbox when you edit skills in a local checkout and want several tools to read the same files. Reserve names owned by another installer with top-level `external = ["plugin-name"]` in `skills.toml`.
+
+## Try one edit without touching your agent settings
+
+With Python 3.11+ and Git on macOS or Linux, run:
+
+```sh
+git clone https://github.com/firstbitelabsllc/skillbox.git
+cd skillbox
+python3 examples/demo.py
+```
+
+Watch for `linked=3`. The demo edits the source once and checks the file through each link. It adds a temporary local Git remote for `doctor --strict` and removes the sandbox on exit. It does not launch an agent or contact a marketplace.
 
 [Live overview](https://firstbitelabsllc.github.io/skillbox/) · [Command reference](docs/reference.md) · [Security model](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
@@ -25,7 +37,7 @@ Hand-rolled symlink scripts break quietly as soon as you use more than two codin
 
 | Failure mode | Shell script / copy-paste | Skillbox |
 | --- | --- | --- |
-| Dirty or diverged Git clone | Syncs half-edited or unpushed skills across tools | **Fail-closed preflight** blocks `sync` on dirty, detached, worktree, ahead, behind, diverged, or no-upstream clones before touching a link |
+| Dirty or diverged Git clone | Syncs half-edited or unpushed skills across tools | **Fail-closed preflight** blocks `sync` on dirty, detached, worktree, ahead, behind or diverged clones before touching a link |
 | Concurrent edits clobbering a real directory | `rm -rf` or blind `unlink` deletes a raced file | **Cooperative `flock` + FD-anchored `renameatx_np` / `renameat2`** refuses to overwrite or delete real files and directories |
 | Retired skill silently reloaded by a dot-folder scan | Parked links inside `~/.claude/skills` get rediscovered | **Out-of-root private recovery journals** (`0700` under `$SKILLBOX_STATE_DIR/recovery`) with rebased absolute links and `origin.json` receipts |
 | Silent drift between tools | Claude reads v2 while Codex still reads v1 | **SHA-256 `SKILL.md` parity doctor** (`doctor --strict --json`) catches 19 distinct mount and source failure classes |
@@ -70,20 +82,20 @@ flowchart LR
   L -. "retire" .-> J
 ```
 
-## Quickstart (30 seconds)
+## Use your own skills
 
-Requires **Python 3.11+** on macOS or Linux. Zero third-party runtime dependencies.
+Start with a committed skills folder and the runtime folders you want to use, such as `~/.agents/skills`. Create those folders before running `init` if they do not exist.
 
-### 1. Install
+### 1. Choose one install method
 
 ```sh
 # Recommended: isolated CLI install with pipx
 pipx install git+https://github.com/firstbitelabsllc/skillbox.git
 
-# Or run directly without installing globally
+# Or try the CLI once with uv (use pipx or pip for the commands below)
 uvx --from git+https://github.com/firstbitelabsllc/skillbox.git skillbox --help
 
-# Or install from a local clone
+# Or, from inside a clone in a virtual environment
 pip install .
 ```
 
@@ -102,15 +114,17 @@ skillbox init --dry-run                       # preview detected hosts and manif
 skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
 ```
 
-`--source` must be a Git folder with the skills committed. A local clone with no remote still links under `sync --no-pull`. `doctor --strict` expects a branch that tracks an upstream and has nothing uncommitted.
+Point `--source` at the folder containing entries such as `hello/SKILL.md`. A clean local Git branch can link without a remote. A configured upstream that cannot be read still blocks sync.
 
 ### 3. Link and verify parity
 
 ```sh
 skillbox sync --no-pull
 skillbox status
-skillbox doctor --strict --json
+skillbox doctor
 ```
+
+For CI, use `skillbox doctor --strict --json` on a clean branch tracking an up-to-date upstream. A local-only branch reports `SOURCE-NO-UPSTREAM` and fails that stricter check.
 
 Example output:
 
@@ -124,16 +138,6 @@ parity:   ok
 
 $ skillbox doctor --strict
 doctor: clean (18 skills across 6 runtimes)
-```
-
-## Try it in an isolated sandbox
-
-Clone the repository and run the self-contained demo. It creates a temporary Git repository and three temporary runtime roots, proves all three read the exact same inode after one edit, passes `doctor --strict`, and removes the temporary workspace on exit.
-
-```sh
-git clone https://github.com/firstbitelabsllc/skillbox.git
-cd skillbox
-python3 examples/demo.py
 ```
 
 ## Supported runtimes
