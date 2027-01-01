@@ -112,6 +112,8 @@ def normalize_target(raw: str) -> str:
 
 def check_links(file_path: Path, base_dir: Path, patterns: list[str]) -> None:
     if not file_path.exists():
+        if file_path in (Path("README.md"), Path("docs/index.html")):
+            bad.append(f"missing required document: {file_path}")
         return
     text = file_path.read_text(encoding="utf-8")
     for pattern in patterns:

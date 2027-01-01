@@ -147,5 +147,11 @@ fresh
 echo "[readme](../README.md \"Main readme\")" >"$tmp/repo/docs/reference.md"
 check "allows valid relative link with title in docs/reference.md" pass "clean"
 
+for doc in README.md docs/index.html; do
+  fresh
+  rm "$tmp/repo/$doc"
+  check "requires $doc" fail "missing required document: $doc"
+done
+
 [ "$fails" -eq 0 ] && echo "public-ready gate test: ok"
 exit "$((fails > 0))"
