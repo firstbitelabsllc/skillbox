@@ -147,6 +147,9 @@ def load():
         m = _load_manifest()
         roots = {k: Path(os.path.expanduser(v)) for k, v in m["roots"].items()}
         sources = []
+        for rname, root in roots.items():
+            if not root.is_absolute():
+                sys.exit(f"root '{rname}' has a relative path {m['roots'][rname]!r}; use an absolute path")
         for sid, s in m.get("sources", {}).items():
             # skillbox sources are LOCAL paths only: your repos + any repo already
             # on disk (incl. a teammate's clone).
@@ -166,9 +169,14 @@ def load():
             path = Path(os.path.expanduser(s["path"]))
             if not path.is_absolute():
                 sys.exit(f"source '{sid}' has a relative path {s['path']!r}; use an absolute path")
+            single_skill = s.get("single_skill")
+            if single_skill is not None:
+                if not isinstance(single_skill, str):
+                    raise TypeError("source single_skill must be a string")
+                single_skill = require_name(single_skill)
             sources.append({
                 "id": sid, "path": path,
-                "priority": s.get("priority", 99), "single_skill": s.get("single_skill"),
+                "priority": s.get("priority", 99), "single_skill": single_skill,
                 "exclude": frozenset(require_name(name) for name in exclude),
                 "hosts": frozenset(hosts),
             })
@@ -228,14 +236,16 @@ def private_suffixes():
 
 def source_skills(src):
     excluded = src.get("exclude", frozenset())
-    if src["single_skill"]:
-        name = src["single_skill"]
+    single_skill = src.get("single_skill")
+    if single_skill is not None:
+        name = require_name(single_skill)
         return ({name: src["path"]}
                 if name not in excluded and (src["path"] / "SKILL.md").exists() else {})
     out = {}
     if src["path"].is_dir():
-        for d in src["path"].iterdir():
+        for d in sorted(src["path"].iterdir(), key=lambda entry: entry.name):
             if not d.name.startswith(".") and d.name not in excluded and (d / "SKILL.md").exists():
+                require_name(d.name)
                 out[d.name] = d
     return out
 
@@ -265,16 +275,21 @@ def resolve_plan(sources):
     """name -> (winning_src, path); collisions {name: [src ids in precedence order]}.
 
     First-wins: earlier source in precedence order wins a name collision; a lower
-    source can still contribute a name no higher source defines."""
+    source can still contribute a name no higher source defines. Collisions are
+    keyed case-insensitively so mixed-case shadows never clobber each other on
+    case-insensitive filesystems such as macOS APFS."""
     plan, collisions = {}, {}
-    external = external_names()
+    canonical_name = {}
+    external_folded = {n.casefold() for n in external_names()}
     for src in sources:  # already sorted by priority
         for name, path in source_skills(src).items():
-            collisions.setdefault(name, []).append(src["id"])
-            if name in external:  # another installer owns this link; never mount over it
+            key = name.casefold()
+            winner_name = canonical_name.setdefault(key, name)
+            collisions.setdefault(winner_name, []).append(src["id"])
+            if key in external_folded:  # another installer owns this link; never mount over it
                 continue
-            if name not in plan:
-                plan[name] = (src, path)
+            if winner_name not in plan:
+                plan[winner_name] = (src, path)
     collisions = {n: owners for n, owners in collisions.items() if len(owners) > 1}
     return plan, collisions
 
@@ -1107,9 +1122,11 @@ def cmd_promote(roots, sources, name, to_id):
         return cmd_promote_org(sources, name)
     if not to_id:
         sys.exit("usage: skillbox promote <name> --to <source-id>|org")
-    if name in collision_map(sources):
-        owners = collision_map(sources)[name]
-        sys.exit(f"'{name}' is shadowed across sources {owners}; resolve the collision "
+    collisions = collision_map(sources)
+    colliding = next((owners for cname, owners in collisions.items()
+                      if cname.casefold() == name.casefold()), None)
+    if colliding:
+        sys.exit(f"'{name}' is shadowed across sources {colliding}; resolve the collision "
                  f"first (e.g. rename one '{name}-mine'). Promoting a colliding name "
                  "would orphan a copy and misdirect the reverse.")
     src, path = resolve(name, sources)
