@@ -39,7 +39,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Syntax check
-        run: python3 -m py_compile bin/skillbox.py skillbox/__init__.py skillbox/__main__.py skillbox/cli.py examples/demo.py tests/test_unit.py
+        run: python3 -m py_compile bin/skillbox.py skillbox/__init__.py skillbox/__main__.py skillbox/cli.py examples/demo.py tests/test_*.py
 
       - name: Hermetic suite
         env:

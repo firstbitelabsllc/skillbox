@@ -7,6 +7,7 @@ and from a built wheel where setuptools packages `bin/` as `skillbox._bin`.
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -35,7 +36,12 @@ def _load_impl() -> ModuleType:
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load skillbox implementation from {script}")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(spec.name, None)
+            raise
         _IMPL = module
     return _IMPL
 
