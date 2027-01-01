@@ -88,30 +88,55 @@ for doc in README.md SECURITY.md CONTRIBUTING.md docs/reference.md docs/index.ht
   fi
 done
 
-# Verify every local asset or doc link in README.md and docs/index.html exists.
+# Verify every local asset or doc link in public docs stays inside the repo and exists.
 python3 - <<'PY' || offenders=$((offenders + 1))
 import re
 import sys
 from pathlib import Path
 
+repo_root = Path(".").resolve()
 bad = []
+md_patterns = [
+    r'!\[[^\]]*\]\(([^)]+)\)',
+    r'\[[^\]]+\]\(([^)]+)\)',
+    r'\b(?:src|href)="([^"]+)"',
+]
+
+def normalize_target(raw: str) -> str:
+    target = raw.strip()
+    if target.startswith("<") and ">" in target:
+        target = target[1:target.index(">")].strip()
+    elif " " in target:
+        target = target.split(None, 1)[0]
+    return target.split("#", 1)[0].split("?", 1)[0].strip()
 
 def check_links(file_path: Path, base_dir: Path, patterns: list[str]) -> None:
+    if not file_path.exists():
+        return
     text = file_path.read_text(encoding="utf-8")
     for pattern in patterns:
         for match in re.findall(pattern, text):
-            target = match.split("#", 1)[0].split("?", 1)[0].strip()
+            target = normalize_target(match)
             if not target or target.startswith(("http://", "https://", "mailto:", "data:")):
                 continue
+            if target.startswith("/"):
+                bad.append(f"{file_path}: local target escapes repository {target!r}")
+                continue
             resolved = (base_dir / target).resolve()
+            if not resolved.is_relative_to(repo_root):
+                bad.append(f"{file_path}: local target escapes repository {target!r}")
+                continue
             if not resolved.exists():
                 bad.append(f"{file_path}: missing local target {target!r}")
 
-check_links(
-    Path("README.md"),
-    Path("."),
-    [r'!\[[^\]]*\]\(([^)]+)\)', r'\[[^\]]+\]\(([^)]+)\)', r'\b(?:src|href)="([^"]+)"'],
-)
+for doc, base in (
+    (Path("README.md"), Path(".")),
+    (Path("CONTRIBUTING.md"), Path(".")),
+    (Path("SECURITY.md"), Path(".")),
+    (Path("docs/reference.md"), Path("docs")),
+):
+    check_links(doc, base, md_patterns)
+
 check_links(
     Path("docs/index.html"),
     Path("docs"),
