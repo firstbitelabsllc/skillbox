@@ -188,7 +188,7 @@ priority = 2
 | `skillbox update [--dry-run]` | Network | Fast-forward Git sources, or fetch and diff incoming commits with `--dry-run` |
 | `skillbox new <name> [--repo ID]` | Mutating | Scaffold a new `SKILL.md` in a source repo and mount it across target hosts |
 | `skillbox add <name> [--source ID]` | Mutating | Symlink a single skill from a configured source |
-| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source; a later `sync` can link it again unless its source excludes it |
+| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source; a later `sync` can link it again unless every source that has it excludes it |
 | `skillbox retire <name> --source ID` | Mutating | Atomically park excluded mounts in an out-of-root recovery journal |
 | `skillbox promote <name> --to ID\|org` | Mutating | Move a skill between source repos (reversible) or emit a draft org plugin PR |
 | `skillbox scrub [<name>] [--to ID] [--dry-run] [--json]` | Read-only | Block private-boundary skills from leaking on `promote` |
@@ -214,4 +214,4 @@ ruff check bin skillbox examples tests
 python3 examples/demo.py
 ```
 
-All tests isolate state via `SKILLBOX_MANIFEST` and `SKILLBOX_STATE_DIR` and never touch your real skill roots or manifest. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, or [open an issue](https://github.com/firstbitelabsllc/skillbox/issues) with the command, output, and minimal reproducing manifest.
+All tests run in temporary folders and never touch your real skill roots or manifest. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, or [open an issue](https://github.com/firstbitelabsllc/skillbox/issues) with the command, output, and minimal reproducing manifest.

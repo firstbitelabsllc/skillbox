@@ -8,6 +8,8 @@ source "$SCRIPT_DIR/lib/sandbox.sh"
 
 SB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/skillbox-init-pkg.XXXXXX")"
 SB_TMP="$(cd "$SB_TMP" && pwd -P)"
+export SKILLBOX_STATE_DIR="$SB_TMP/state"
+mkdir -p "$SKILLBOX_STATE_DIR" && chmod 700 "$SKILLBOX_STATE_DIR"
 trap 'rm -rf "$SB_TMP"' EXIT
 echo "sandbox: $SB_TMP"
 

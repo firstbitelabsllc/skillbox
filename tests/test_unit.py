@@ -884,7 +884,7 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
 
         removed = self.run_cli("source", "rm", "mate")
         self.assertEqual(removed.returncode, 0, removed.stderr)
-        self.assertIn("moves a name another source also has to that source", removed.stdout)
+        self.assertIn("moves a name another source also provides to that source", removed.stdout)
         self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
         self.assertEqual(os.readlink(self.runtime / "alpha"), own)
         self.assertEqual(os.readlink(self.runtime / "only-mate"), str(mate / "only-mate"))

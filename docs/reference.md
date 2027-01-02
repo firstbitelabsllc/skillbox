@@ -13,7 +13,8 @@ skillbox list                       installed skills and the source repo each li
 skillbox new <name> [--repo ID]     scaffold a new skill and link it into target runtimes
 skillbox add <name> [--source ID]   link an existing source skill into target runtimes
 skillbox rm <name>                  unlink symlinks in named runtime slots; leave the source untouched;
-                                    a later sync can link it again unless its source excludes it
+                                    a later sync can link it again unless every source that has it
+                                    excludes it
 skillbox retire <name> --source ID  atomically park globally or host-excluded mounts outside runtime roots
 skillbox promote <name> --to ID     move a skill to another source repo and relink (reversible)
 skillbox promote <name> --to org    emit a plugin manifest and print a DRAFT PR command (never sends)
