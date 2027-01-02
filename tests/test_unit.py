@@ -870,6 +870,29 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
         dotted = self.run_cli("source", "add", "my.team", str(mate))
         self.assertIn('exclude = ["skill-name"] under [sources."my.team"]', dotted.stdout)
 
+    def test_rm_succeeds_when_a_source_holds_a_badly_named_folder(self) -> None:
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        mate = self.root / "mate"
+        _write_skill(mate, "one")
+        self.assertEqual(self.run_cli("source", "add", "mate", str(mate)).returncode, 0)
+        _write_skill(mate, "My Skill")  # what a `git pull` of a teammate's folder can bring in
+
+        removed = self.run_cli("rm", "alpha")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((self.runtime / "alpha").is_symlink())
+        self.assertIn("under [sources.personal] in", removed.stdout)
+        self.assertIn("could not check whether [sources.mate] links alpha again: invalid skill name", removed.stdout)
+
+    def test_rm_points_to_the_spelling_that_is_linked(self) -> None:
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        if (self.runtime / "ALPHA").is_symlink():
+            self.skipTest("this filesystem ignores case, so `rm ALPHA` removes the link itself")
+        wrong = self.run_cli("rm", "ALPHA")
+        self.assertEqual(wrong.returncode, 0, wrong.stderr)
+        self.assertIn("it is linked as alpha: run `skillbox rm alpha`", wrong.stdout)
+        self.assertNotIn("add it to exclude", wrong.stdout)
+        self.assertTrue((self.runtime / "alpha").is_symlink())
+
     def test_rm_says_sync_brings_the_skill_back_unless_excluded(self) -> None:
         self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
         removed = self.run_cli("rm", "alpha")

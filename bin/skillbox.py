@@ -1190,16 +1190,30 @@ def cmd_rm(roots, sources, skill):
                 print(f"kept {rname}/{skill}: entry changed during removal; preserved at {preserved}")
     if not n:
         print(f"{skill}: no symlinks found in configured runtime slots")
+    if skill.casefold() in {name.casefold() for name in external_names()}:
+        return
     # sync matches names without regard to case, so name every source that spells it another way too.
-    providers = []
+    providers, others, unread = [], set(), []
     for s in sources:
-        for name in source_skills(s):
+        table = f"[sources.{_toml_key(s['id'])}]"
+        try:
+            names = source_skills(s)
+        except (SystemExit, OSError) as error:  # the links are gone by now: a bad source cannot fail `rm`
+            unread.append((table, error.code if isinstance(error, SystemExit) else error))
+            continue
+        for name in names:
             if name.casefold() == skill.casefold():
-                table = f"[sources.{_toml_key(s['id'])}]"
                 providers.append(table if name == skill else f'{table} (spelled "{name}" there)')
-    if providers and skill.casefold() not in {n.casefold() for n in external_names()}:
+                if name != skill:
+                    others.add(name)
+    linked = sorted(name for name in others if any((root / name).is_symlink() for root in roots.values()))
+    if not n and linked:
+        print(f"it is linked as {linked[0]}: run `skillbox rm {linked[0]}`")
+    elif providers:
         print(f"the next `skillbox sync` links {skill} again. To keep it out, add it to exclude "
               f"under {' and '.join(providers)} in {MANIFEST}")
+    for table, why in unread:
+        print(f"could not check whether {table} links {skill} again: {why}")
 
 
 def cmd_retire(roots, sources, skill, source_id):
