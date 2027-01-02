@@ -102,7 +102,7 @@ skillbox init --dry-run                       # preview detected hosts and manif
 skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
 ```
 
-`--source` must be a Git folder with the skills committed. A local clone with no remote still links under `sync --no-pull`. `doctor --strict` expects a branch that tracks an upstream and has nothing uncommitted.
+`--source` takes your skills folder or the repository root above it. `init` also creates any skills folder a detected runtime does not have yet. Use a Git clone with the skills committed: a local clone with no remote still links under `sync --no-pull`. The strict check in the next step also expects a branch that tracks an upstream, with everything committed and pushed.
 
 ### 3. Link and verify parity
 
@@ -180,7 +180,7 @@ priority = 2
 
 | Command | Mode | Purpose |
 | --- | --- | --- |
-| `skillbox init [--dry-run] [--force] [--json] [--source PATH]` | Write / Preview | Auto-detect installed runtimes and generate `~/.skillbox/skills.toml` |
+| `skillbox init [--dry-run] [--force] [--json] [--source PATH]` | Write / Preview | Auto-detect installed runtimes, create their missing skills folders, and generate `~/.skillbox/skills.toml` |
 | `skillbox status [--json]` | Read-only | One-screen summary of roots, sources, installed count, and parity |
 | `skillbox list` | Read-only | List installed skills alongside the source that actually backs each link |
 | `skillbox sync [--no-pull]` | Mutating | Preflight Git sources, pull unless `--no-pull`, relink winners, prune dead links |
@@ -188,12 +188,12 @@ priority = 2
 | `skillbox update [--dry-run]` | Network | Fast-forward Git sources, or fetch and diff incoming commits with `--dry-run` |
 | `skillbox new <name> [--repo ID]` | Mutating | Scaffold a new `SKILL.md` in a source repo and mount it across target hosts |
 | `skillbox add <name> [--source ID]` | Mutating | Symlink a single skill from a configured source |
-| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source |
+| `skillbox rm <name>` | Mutating | Unlink a named skill across runtime roots without touching its source; a later `sync` can link it again unless every source that has it excludes it |
 | `skillbox retire <name> --source ID` | Mutating | Atomically park excluded mounts in an out-of-root recovery journal |
 | `skillbox promote <name> --to ID\|org` | Mutating | Move a skill between source repos (reversible) or emit a draft org plugin PR |
 | `skillbox scrub [<name>] [--to ID] [--dry-run] [--json]` | Read-only | Block private-boundary skills from leaking on `promote` |
-| `skillbox source add\|rm ...` | Mutating | Register or remove a local source repository in the manifest |
-| `skillbox diff\|log <name>` | Read-only | Inspect a skill folder's uncommitted Git diff or commit history |
+| `skillbox source add\|rm ...` | Mutating | Register or remove a local source repository in the manifest; the next `sync` links an added one's skills, and a shared name goes to the lower priority number |
+| `skillbox diff\|log <name>` | Read-only | Inspect a skill folder's uncommitted Git diff (new files included) or commit history |
 
 Read [docs/reference.md](docs/reference.md) for full semantics, environment variables, and uninstall steps.
 
@@ -202,7 +202,7 @@ Read [docs/reference.md](docs/reference.md) for full semantics, environment vari
 - **Local sources only:** `[sources.*]` entries are local filesystem paths. Skillbox has no background daemon and no remote catalog installer.
 - **Read before mounting:** Skillbox verifies symlink integrity and Git source health; it does not audit what a `SKILL.md` instructs an agent to do.
 - **Non-destructive by default:** Existing real files and directories in runtime slots are refused and preserved. Only symlinks are replaceable.
-- **PATH collision note:** An unrelated npm package also uses the name `skillbox`. `skillbox doctor --strict` detects this as `PATH-SHADOW`; verify with `command -v skillbox` and place `~/.local/bin` first on `PATH`.
+- **PATH collision note:** An unrelated npm package also uses the name `skillbox`. When that one comes first on `PATH`, typing `skillbox` runs it instead, and this tool's `doctor --strict` reports `PATH-SHADOW`. Check with `command -v skillbox` and put the folder that holds this tool first on `PATH`.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting instructions.
 
@@ -214,4 +214,4 @@ ruff check bin skillbox examples tests
 python3 examples/demo.py
 ```
 
-All tests isolate state via `SKILLBOX_MANIFEST` and `SKILLBOX_STATE_DIR` and never touch your real home directory or skill roots. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, or [open an issue](https://github.com/firstbitelabsllc/skillbox/issues) with the command, output, and minimal reproducing manifest.
+All tests run in temporary folders and never touch your real skill roots or manifest. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, or [open an issue](https://github.com/firstbitelabsllc/skillbox/issues) with the command, output, and minimal reproducing manifest.
