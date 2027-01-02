@@ -37,8 +37,8 @@ Options may come before or after the names. The whole command line is checked be
 ## First run
 
 - **Folders:** `init` creates every skills folder it writes into `[roots]` (for example `~/.claude/skills` when only `~/.claude` exists). `init --dry-run` prints the manifest and lists those folders as comments, and changes nothing.
-- **Source:** `--source` takes a folder of skills or a repository root that contains `skills/`. An empty folder is accepted, and `init` says that it found no skills there.
-- **Existing manifest:** `init` refuses to replace one. `init --force` first copies it to `$SKILLBOX_STATE_DIR` as `skills.toml.bak1`, `skills.toml.bak2` and so on, readable only by you. A manifest that is a symlink stays a symlink, and the file it points to gets the new text.
+- **Source:** `--source` takes a folder of skills or a repository root that contains `skills/`. An empty folder is accepted, and `init` says that it found no skills there. A badly named skill folder stops `init` before it writes, and so does a value that starts with `-` (write `./-name` for such a folder).
+- **Existing manifest:** `init` refuses to replace one. `init --force` first copies it to `$SKILLBOX_STATE_DIR` as `skills.toml.bak1`, `skills.toml.bak2` and so on, readable only by you. A manifest that is a symlink stays a symlink, and the file it points to gets the new text. It refuses the same links as `source add` and `source rm`, such as one that leads out of your home folder from inside it.
 - **Afterwards:** `sync` creates no folders. It names every configured skills folder that is missing and every slot where a real file or folder is in the way.
 
 ## Source precedence and sharing model
