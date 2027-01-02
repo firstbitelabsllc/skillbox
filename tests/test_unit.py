@@ -1259,6 +1259,54 @@ class TestFirstRun(SkillboxTestCase):
         self.assertIn("link to a missing file", dangling.stderr)
         self.assertTrue(self.manifest.is_symlink())
 
+    def test_init_force_refuses_a_linked_manifest_that_source_add_refuses(self) -> None:
+        outside = self.root / "outside" / "skills.toml"
+        outside.parent.mkdir()
+        outside.write_text("# not yours to rewrite\n", encoding="utf-8")
+        linked = self.home / ".skillbox" / "skills.toml"
+        linked.parent.mkdir()
+        linked.symlink_to(outside)
+
+        preview = self.run_cli("init", "--force", "--dry-run", "--json", manifest=linked)
+        self.assertFalse(json.loads(preview.stdout)["would_write"])
+        res = self.run_cli("init", "--force", "--json", manifest=linked)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("escapes home directory", json.loads(res.stdout)["error"])
+        self.assertEqual(outside.read_text(encoding="utf-8"), "# not yours to rewrite\n")
+        self.assertEqual(os.readlink(linked), str(outside))
+        self.assertEqual(list(self.state.glob("skills.toml.bak*")), [])
+
+    def test_init_refuses_a_badly_named_skill_folder_and_still_answers_in_json(self) -> None:
+        source = self.root / "src"
+        _write_skill(source, "My Skill")
+        res = self.run_cli("init", "--json", "--source", str(source))
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("invalid skill name", json.loads(res.stdout)["error"])
+        self.assertIn(str(source), json.loads(res.stdout)["error"])
+        self.assertFalse(self.manifest.exists())
+
+    def test_init_refuses_a_short_option_as_the_source_path(self) -> None:
+        refused = self.run_cli("init", "--source", "-n")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--source needs a path", refused.stderr)
+        self.assertFalse(self.manifest.exists())
+        self.assertEqual(self.run_cli("init", "--dry-run", "--source", "./-n").returncode, 0)
+
+    def test_rm_hint_matches_names_the_way_sync_does(self) -> None:
+        runtime = self.root / "roots" / "claude"
+        runtime.mkdir(parents=True)
+        _write_skill(self.root / "one", "Alpha")
+        _write_skill(self.root / "two", "alpha")
+        tables = (f"[roots]\nclaude = {json.dumps(str(runtime))}\n"
+                  f"[sources.one]\npath = {json.dumps(str(self.root / 'one'))}\npriority = 1\n"
+                  f"[sources.two]\npath = {json.dumps(str(self.root / 'two'))}\npriority = 2\n")
+        self.write_manifest(tables)
+        hint = self.run_cli("rm", "Alpha").stdout
+        self.assertIn('under [sources.one] and [sources.two] (spelled "alpha" there) in', hint)
+
+        self.write_manifest('external = ["ALPHA"]\n' + tables)
+        self.assertNotIn("links Alpha again", self.run_cli("rm", "Alpha").stdout)
+
     def test_sync_names_missing_folders_and_blocked_slots(self) -> None:
         r_claude = self.root / "roots" / "claude"
         r_codex = self.root / "roots" / "codex"

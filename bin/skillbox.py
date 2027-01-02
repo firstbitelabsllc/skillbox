@@ -1190,8 +1190,14 @@ def cmd_rm(roots, sources, skill):
                 print(f"kept {rname}/{skill}: entry changed during removal; preserved at {preserved}")
     if not n:
         print(f"{skill}: no symlinks found in configured runtime slots")
-    providers = [f"[sources.{_toml_key(s['id'])}]" for s in sources if skill in source_skills(s)]
-    if providers and skill not in external_names():
+    # sync matches names without regard to case, so name every source that spells it another way too.
+    providers = []
+    for s in sources:
+        for name in source_skills(s):
+            if name.casefold() == skill.casefold():
+                table = f"[sources.{_toml_key(s['id'])}]"
+                providers.append(table if name == skill else f'{table} (spelled "{name}" there)')
+    if providers and skill.casefold() not in {n.casefold() for n in external_names()}:
         print(f"the next `skillbox sync` links {skill} again. To keep it out, add it to exclude "
               f"under {' and '.join(providers)} in {MANIFEST}")
 
@@ -2318,6 +2324,11 @@ def _init_refusal(force):
                 f"({os.readlink(MANIFEST)}); fix or remove the link first")
     if MANIFEST.exists() and not force:
         return f"manifest already exists at {MANIFEST}; pass --force to overwrite"
+    if MANIFEST.exists():
+        try:
+            _resolve_manifest_write_target(MANIFEST)  # refuse the same files and links as `source add`
+        except SystemExit as unsafe:
+            return str(unsafe.code)
     return None
 
 
@@ -2337,20 +2348,24 @@ def _keep_manifest_copy():
 
 def cmd_init(dry_run=False, force=False, as_json=False, source=None):
     roots, detected, used_fallback = _detect_hosts()
+    source_path = "~/src/my-skills/skills"
     if source is not None:
         given = Path(os.path.expanduser(source)).absolute()
         # Same rule as `source add`: a repository root stands for its skills/ folder.
         # Unlike `source add`, an empty or future folder is fine: `new` fills it.
-        fallback = given / "skills" if (given / "skills").is_dir() else given
-        source_path = str(_resolve_source_path(source) or fallback)
-    else:
-        source_path = "~/src/my-skills/skills"
-    n_skills = len(source_skills({"path": Path(os.path.expanduser(source_path)), "single_skill": None}))
+        source_path = str(given / "skills" if (given / "skills").is_dir() else given)
+    n_skills = bad_source = None
+    try:
+        if source is not None:
+            source_path = str(_resolve_source_path(source) or source_path)
+        n_skills = len(source_skills({"path": Path(os.path.expanduser(source_path)), "single_skill": None}))
+    except SystemExit as invalid:  # every later command would stop on that folder too
+        bad_source = f"{invalid.code} (found under {source or source_path})"
     toml_text = _render_init_toml(roots, source_path)
     root_paths = [Path(os.path.expanduser(path)) for path in roots.values()]
     missing_roots = [path for path in root_paths if not path.is_dir()]
     exists = MANIFEST.exists() or MANIFEST.is_symlink()
-    refusal = _init_refusal(force)
+    refusal = _init_refusal(force) or bad_source
 
     payload = {
         "manifest": str(MANIFEST),
@@ -2501,6 +2516,8 @@ def _parse_args(args):
             value = next(tokens, "")
             if not value.strip() or value.startswith("--") or value in _HELP_OPTIONS:
                 refuse(f"{token} needs a value")
+            if command == "init" and token == "--source" and value.startswith("-"):
+                refuse("--source needs a path (use ./ for a name starting with '-')")
             if token in options:
                 refuse(f"{token} is given twice")
             options[token] = value
