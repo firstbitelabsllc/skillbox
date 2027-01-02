@@ -860,7 +860,7 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
         _write_skill(mate, "mateb")
         added = self.run_cli("source", "add", "mate", str(mate))
         self.assertEqual(added.returncode, 0, added.stderr)
-        self.assertIn("the next `skillbox sync` links every skill in it", added.stdout)
+        self.assertIn("the next `skillbox sync` links its skills", added.stdout)
         self.assertIn('exclude = ["skill-name"] under [sources.mate]', added.stdout)
         self.assertEqual(list(self.runtime.iterdir()), [])
 
@@ -869,6 +869,27 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
 
         dotted = self.run_cli("source", "add", "my.team", str(mate))
         self.assertIn('exclude = ["skill-name"] under [sources."my.team"]', dotted.stdout)
+
+    def test_source_add_and_rm_say_what_happens_to_a_shared_name(self) -> None:
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        own = os.readlink(self.runtime / "alpha")
+        mate = self.root / "mate"
+        _write_skill(mate, "alpha")
+        _write_skill(mate, "only-mate")
+        added = self.run_cli("source", "add", "mate", str(mate), "--priority", "0")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertIn("the lower priority number wins", added.stdout)
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        self.assertEqual(os.readlink(self.runtime / "alpha"), str(mate / "alpha"))
+
+        removed = self.run_cli("source", "rm", "mate")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertIn("moves a name another source also has to that source", removed.stdout)
+        self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
+        self.assertEqual(os.readlink(self.runtime / "alpha"), own)
+        self.assertEqual(os.readlink(self.runtime / "only-mate"), str(mate / "only-mate"))
+        problems = json.loads(self.run_cli("doctor", "--json").stdout)["problems"]
+        self.assertEqual([p["where"] for p in problems if p["kind"] == "UNMANAGED"], ["only-mate"])
 
     def test_rm_succeeds_when_a_source_holds_a_badly_named_folder(self) -> None:
         self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
@@ -897,7 +918,7 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
         self.assertEqual(self.run_cli("sync", "--no-pull").returncode, 0)
         removed = self.run_cli("rm", "alpha")
         self.assertEqual(removed.returncode, 0, removed.stderr)
-        self.assertIn("the next `skillbox sync` links alpha again", removed.stdout)
+        self.assertIn("`skillbox sync` can link alpha again", removed.stdout)
         self.assertIn("[sources.personal]", removed.stdout)
         self.run_cli("sync", "--no-pull")
         self.assertTrue((self.runtime / "alpha").is_symlink())
@@ -905,7 +926,7 @@ class TestMessagesSayWhatHappens(SkillboxTestCase):
         # Following the advice works, and then there is nothing left to warn about.
         with self.manifest.open("a", encoding="utf-8") as f:
             f.write('exclude = ["alpha"]\n')
-        self.assertNotIn("links alpha again", self.run_cli("rm", "alpha").stdout)
+        self.assertNotIn("can link alpha again", self.run_cli("rm", "alpha").stdout)
         self.run_cli("sync", "--no-pull")
         self.assertFalse((self.runtime / "alpha").is_symlink())
 
@@ -1328,7 +1349,7 @@ class TestFirstRun(SkillboxTestCase):
         self.assertIn('under [sources.one] and [sources.two] (spelled "alpha" there) in', hint)
 
         self.write_manifest('external = ["ALPHA"]\n' + tables)
-        self.assertNotIn("links Alpha again", self.run_cli("rm", "Alpha").stdout)
+        self.assertNotIn("can link Alpha again", self.run_cli("rm", "Alpha").stdout)
 
     def test_sync_names_missing_folders_and_blocked_slots(self) -> None:
         r_claude = self.root / "roots" / "claude"

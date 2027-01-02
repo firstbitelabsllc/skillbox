@@ -12,13 +12,13 @@ Commands:
   skillbox new <name> [--repo ID]    scaffold a new skill (default: your own repo) and link it everywhere
   skillbox add <name> [--source ID]  symlink an existing source skill into every runtime root
   skillbox rm <name>                 unlink it from every runtime (source folder untouched); the next
-                                     sync links it again unless its source excludes it
+                                     sync can link it again unless its source excludes it
   skillbox retire <name> --source ID safely park globally or host-excluded mounts; refuses foreign or replacement mounts
   skillbox promote <name> --to ID    move the skill to another source repo (reversible) and relink
   skillbox promote <name> --to org   emit a plugin manifest + print the DRAFT marketplace PR (never sends)
   skillbox source add <id> <path> [--priority N]
                                      add a local source repo (e.g. a teammate's clone); the next sync
-                                     links its skills; `source rm <id>` reverses
+                                     links its skills; `source rm <id>` removes the entry
   skillbox source rm <id>            remove a source block from the manifest (leaves mounts untouched)
   skillbox diff <name>               the skill's uncommitted git diff, new files included
   skillbox log <name>                the skill's commit history (recent versions of the folder)
@@ -1210,7 +1210,7 @@ def cmd_rm(roots, sources, skill):
     if not n and linked:
         print(f"it is linked as {linked[0]}: run `skillbox rm {linked[0]}`")
     elif providers:
-        print(f"the next `skillbox sync` links {skill} again. To keep it out, add it to exclude "
+        print(f"`skillbox sync` can link {skill} again. To keep it out, add it to exclude "
               f"under {' and '.join(providers)} in {MANIFEST}")
     for table, why in unread:
         print(f"could not check whether {table} links {skill} again: {why}")
@@ -2111,8 +2111,8 @@ def _resolve_source_path(path):
 
 def cmd_source_add(name, path, priority=None):
     """Add a local source repo to the manifest (e.g. a teammate's clone). Born
-    LOWEST precedence so it can never shadow your own skills. The next sync links
-    everything in it that no other source provides. Reversible via source rm."""
+    lowest precedence, so without --priority it never shadows your own skills.
+    The next sync links its skills. Reversible via source rm."""
     require_name(name)
     _, sources = load()
     if any(s["id"] == name for s in sources):
@@ -2129,8 +2129,8 @@ def cmd_source_add(name, path, priority=None):
     _write_manifest_text(MANIFEST, updated)
     n = len(source_skills({"path": resolved, "single_skill": None}))
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
-    print("nothing is linked yet: the next `skillbox sync` links every skill in it, except names that "
-          "another source or installer already owns")
+    print("this linked nothing: the next `skillbox sync` links its skills, except names listed in `external`. "
+          "Where two sources share a name, the lower priority number wins (a tie goes to the one listed first)")
     print(f"to leave some out, first add exclude = [\"skill-name\"] under [sources.{_toml_key(name)}] in {MANIFEST}")
     print(f"reverse: skillbox source rm {name}")
 
@@ -2167,7 +2167,8 @@ def cmd_source_rm(name):
     del lines[start:end]
     _write_manifest_text(MANIFEST, "".join(lines))
     print(f"removed source '{name}' from {MANIFEST}")
-    print("its skills stay linked until you run `skillbox rm <name>`; doctor lists them as UNMANAGED.")
+    print("its skills stay linked for now. The next `skillbox sync` moves a name another source also has to "
+          "that source. The others stay until you run `skillbox rm <name>`; doctor lists them as UNMANAGED.")
 
 
 # ── git view (read-only: per-skill uncommitted diff + version history) ───────

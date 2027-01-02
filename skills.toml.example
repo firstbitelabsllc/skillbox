@@ -46,8 +46,9 @@ path = "~/src/solo-skill"
 priority = 3
 single_skill = "solo"
 
-# A teammate's clone. `skillbox sync` links every skill in it, except names a
-# higher-priority source already provides. List the ones to leave out:
+# A teammate's clone. `skillbox sync` links its skills; where two sources share
+# a name, the lower priority number wins. Before the first sync, list the ones to
+# leave out:
 # [sources.coworker]
 # path = "~/src/coworker-skills/skills"
 # priority = 50

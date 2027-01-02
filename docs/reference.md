@@ -13,7 +13,7 @@ skillbox list                       installed skills and the source repo each li
 skillbox new <name> [--repo ID]     scaffold a new skill and link it into target runtimes
 skillbox add <name> [--source ID]   link an existing source skill into target runtimes
 skillbox rm <name>                  unlink symlinks in named runtime slots; leave the source untouched;
-                                    the next sync links the skill again unless its source excludes it
+                                    a later sync can link it again unless its source excludes it
 skillbox retire <name> --source ID  atomically park globally or host-excluded mounts outside runtime roots
 skillbox promote <name> --to ID     move a skill to another source repo and relink (reversible)
 skillbox promote <name> --to org    emit a plugin manifest and print a DRAFT PR command (never sends)
@@ -21,7 +21,8 @@ skillbox scrub [<name>] [--to ID] [--dry-run] [--json]
                                     audit private-boundary skills that would leak on promote
 skillbox source add <id> <path> [--priority N]
                                     register a local source repo (lowest precedence by default);
-                                    the next sync links every skill in it
+                                    the next sync links its skills; a shared name goes to the
+                                    lower priority number
 skillbox source rm <id>             remove a source block from the manifest (preserves mounts and comments)
 skillbox diff <name>                show uncommitted Git diff for the skill folder, new files included
 skillbox log <name>                 show recent Git commit history for the skill folder
@@ -32,14 +33,14 @@ skillbox --version                  print CLI version without reading a manifest
 skillbox --help | <cmd> --help      print usage without reading a manifest or acquiring a lock
 ```
 
-Options may come before or after the names. The whole command line is checked before the manifest is read or the mutation lock is taken: an unknown option, an extra word, a missing name or an option that takes a value given twice is refused with zero side effects.
+Options may come before or after the names. An unknown option, an extra word, a missing name or an option that takes a value given twice is refused before the manifest is read or the mutation lock is taken.
 
 ## First run
 
 - **Folders:** `init` creates every skills folder it writes into `[roots]` (for example `~/.claude/skills` when only `~/.claude` exists). `init --dry-run` prints the manifest and lists those folders as comments, and changes nothing.
 - **Source:** `--source` takes a folder of skills or a repository root that contains `skills/`. An empty folder is accepted, and `init` says that it found no skills there. A badly named skill folder stops `init` before it writes, and so does a value that starts with `-` (write `./-name` for such a folder).
 - **Existing manifest:** `init` refuses to replace one. `init --force` first copies it to `$SKILLBOX_STATE_DIR` as `skills.toml.bak1`, `skills.toml.bak2` and so on, readable only by you. A manifest that is a symlink stays a symlink, and the file it points to gets the new text. It refuses the same links as `source add` and `source rm`, such as one that leads out of your home folder from inside it.
-- **Afterwards:** `sync` creates no folders. It names every configured skills folder that is missing and every slot where a real file or folder is in the way.
+- **Afterwards:** `sync` creates no skills folders. When it runs, it names every configured skills folder that is missing and every slot where a real file or folder is in the way.
 
 ## Source precedence and sharing model
 
@@ -47,7 +48,7 @@ A skill's sharing tier is simply **which source repository holds the folder**, s
 
 - **First-wins overlay:** Sources are ordered by ascending `priority` (lower number wins name collisions). A lower-priority source still contributes every skill name not defined by a higher-priority source.
 - **Explicit creation and promotion:** `new` writes into `$SKILLBOX_DEFAULT_SOURCE` (default `personal`). `promote <name> --to <id>` is the single deliberate sharing command; it moves the folder between repos, relinks every target runtime, and prints the exact reverse command. It never auto-commits either Git repository.
-- **What `sync` links:** every skill in every source, minus `exclude`, `external` and names a higher-priority source already provides. `add` links one skill right away. `rm` lasts until the next `sync`; to keep a skill out, list it in `exclude`.
+- **What `sync` links:** every skill in every source, minus `exclude`, `external` and names a higher-priority source already provides. `add` links one skill right away. A later `sync` can undo `rm`; to keep a skill out, list it in `exclude` in every source that has it.
 - **Single-skill sources:** Set `single_skill = "<name>"` on a source whose repository root directly contains `SKILL.md`.
 
 ## Host scoping and native plugin coexistence
@@ -61,7 +62,7 @@ A skill's sharing tier is simply **which source repository holds the folder**, s
 
 `update` and the default `sync` run `git pull --ff-only` against each distinct Git checkout. `update --dry-run` runs `git fetch` to preview incoming commits and changed files without modifying the working tree. Use `sync --no-pull` for a local-only relink and prune pass.
 
-Before `sync` migrates recovery journals, relinks, or prunes, it checks every declared Git source and re-checks after computing the mount plan. A refusal names each folder and what is wrong with it. Plain non-Git folders remain usable for local experiments; `doctor --strict` flags them as `SOURCE-NOT-GIT`.
+Before `sync` migrates recovery journals, relinks, or prunes, it checks every declared Git source and re-checks after computing the mount plan. A refusal says what stopped it. Plain non-Git folders remain usable for local experiments; `doctor --strict` flags them as `SOURCE-NOT-GIT`.
 
 | Diagnostic kind | Default `doctor` | `doctor --strict` | Meaning |
 | --- | --- | --- | --- |
