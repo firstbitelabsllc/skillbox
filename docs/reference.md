@@ -75,12 +75,12 @@ Before `sync` migrates recovery journals, relinks, or prunes, it checks every de
 | `UNMANAGED` | Informational | Blocking | Symlink in a runtime root is not owned by any source or `external` |
 | `SHADOWED` | Informational | Blocking | Multiple sources define the same skill name |
 | `PATH-SHADOW` | Informational | Blocking | Typing `skillbox` starts a different program, because that one comes first on `PATH`. A wrapper script that starts Skillbox, such as a pyenv shim, is reported too |
-| `SOURCE-MISSING` | Informational | Blocking | Configured source path does not exist |
+| `SOURCE-MISSING` | Blocking | Blocking | Configured source path does not exist or is not a directory |
 | `SOURCE-NOT-GIT` | Informational | Blocking | Source path is not inside a Git clone |
 | `SOURCE-DIRTY` | Informational | Blocking | Git source has uncommitted or untracked changes |
 | `SOURCE-DETACHED` | Informational | Blocking | Git source is on a detached `HEAD` |
 | `SOURCE-WORKTREE` | Informational | Blocking | Git source is a linked worktree rather than a normal clone |
-| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Git branch has no tracking upstream configured |
+| `SOURCE-NO-UPSTREAM` | Informational | Blocking | Git branch has no tracking upstream configured. `sync --no-pull` still links a clean local clone; `sync` with pull and `doctor --strict` refuse it |
 | `SOURCE-AHEAD` | Informational | Blocking | Local branch has unpushed commits ahead of upstream |
 | `SOURCE-BEHIND` | Informational | Blocking | Local branch is behind its upstream ref |
 | `SOURCE-DIVERGED` | Informational | Blocking | Local branch is both ahead of and behind upstream |

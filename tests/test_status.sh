@@ -65,7 +65,36 @@ else
   _sb_fail "status --json drift mismatch"
 fi
 
-# 4. Unknown option rejected
+# 4. Missing configured source directory -> status and doctor exit 1 and report missing source
+sb_skillbox add alpha >/dev/null
+mv "$SB_TMP/src/solo" "$SB_TMP/src/solo-moved"
+sb_fails "status exits non-zero when a configured source is missing" sb_skillbox status
+missing_out=$(sb_skillbox status 2>&1 || true)
+sb_contains "status text notes missing source" "$missing_out" "1 missing"
+sb_contains "status text names blocking problem on missing source" "$missing_out" "blocking problem"
+
+sb_fails "doctor exits non-zero when a configured source is missing" sb_skillbox doctor
+doc_missing_out=$(sb_skillbox doctor 2>&1 || true)
+sb_contains "doctor names SOURCE-MISSING" "$doc_missing_out" "SOURCE-MISSING"
+
+sb_fails "status --json exits non-zero when a configured source is missing" sb_skillbox status --json
+missing_json=$(sb_skillbox status --json || true)
+if python3 - "$missing_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["healthy"] is False, d
+assert d["blocking_problems"] >= 1, d
+missing = [s for s in d["sources"] if not s["exists"]]
+assert len(missing) == 1, d
+PY
+then
+  _sb_pass "status --json reports healthy=false and blocking_problems>=1 on missing source"
+else
+  _sb_fail "status --json missing-source mismatch"
+fi
+mv "$SB_TMP/src/solo-moved" "$SB_TMP/src/solo"
+
+# 5. Unknown option rejected
 sb_fails "status --bogus rejected" sb_skillbox status --bogus
 
 # 5. OSS docs hygiene: SECURITY.md & CONTRIBUTING.md exist and contain zero em dashes

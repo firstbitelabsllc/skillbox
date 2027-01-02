@@ -93,10 +93,10 @@ _DEFAULT_PRIVATE_SUFFIXES = ("-private", "-local")
 
 _BLOCKING_DOCTOR_KINDS = {
     "BROKEN", "MISSING", "DRIFTED", "MISSING-ROOT", "PARITY", "OCCUPIED",
-    "LEGACY-RECOVERY",
+    "LEGACY-RECOVERY", "SOURCE-MISSING",
 }
 _STRICT_BLOCKING_DOCTOR_KINDS = _BLOCKING_DOCTOR_KINDS | {
-    "SOURCE-MISSING", "SOURCE-DIRTY", "SOURCE-DETACHED", "SOURCE-WORKTREE",
+    "SOURCE-DIRTY", "SOURCE-DETACHED", "SOURCE-WORKTREE",
     "SOURCE-AHEAD", "SOURCE-BEHIND", "SOURCE-DIVERGED",
     "UNMANAGED", "SHADOWED", "PATH-SHADOW", "SOURCE-NOT-GIT",
     "SOURCE-NO-UPSTREAM",
@@ -144,6 +144,9 @@ def load():
         m = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
         roots = {k: Path(os.path.expanduser(v)) for k, v in m["roots"].items()}
         sources = []
+        for rname, root in roots.items():
+            if not root.is_absolute():
+                sys.exit(f"root '{rname}' has a relative path {m['roots'][rname]!r}; use an absolute path")
         for sid, s in m.get("sources", {}).items():
             # skillbox sources are LOCAL paths only: your repos + any repo already
             # on disk (incl. a teammate's clone).
@@ -163,9 +166,14 @@ def load():
             path = Path(os.path.expanduser(s["path"]))
             if not path.is_absolute():
                 sys.exit(f"source '{sid}' has a relative path {s['path']!r}; use an absolute path")
+            single_skill = s.get("single_skill")
+            if single_skill is not None:
+                if not isinstance(single_skill, str):
+                    raise TypeError("source single_skill must be a string")
+                single_skill = require_name(single_skill)
             sources.append({
                 "id": sid, "path": path,
-                "priority": s.get("priority", 99), "single_skill": s.get("single_skill"),
+                "priority": s.get("priority", 99), "single_skill": single_skill,
                 "exclude": frozenset(require_name(name) for name in exclude),
                 "hosts": frozenset(hosts),
             })
@@ -225,14 +233,16 @@ def private_suffixes():
 
 def source_skills(src):
     excluded = src.get("exclude", frozenset())
-    if src["single_skill"]:
-        name = src["single_skill"]
+    single_skill = src.get("single_skill")
+    if single_skill is not None:
+        name = require_name(single_skill)
         return ({name: src["path"]}
                 if name not in excluded and (src["path"] / "SKILL.md").exists() else {})
     out = {}
     if src["path"].is_dir():
-        for d in src["path"].iterdir():
+        for d in sorted(src["path"].iterdir(), key=lambda entry: entry.name):
             if not d.name.startswith(".") and d.name not in excluded and (d / "SKILL.md").exists():
+                require_name(d.name)
                 out[d.name] = d
     return out
 
@@ -262,16 +272,21 @@ def resolve_plan(sources):
     """name -> (winning_src, path); collisions {name: [src ids in precedence order]}.
 
     First-wins: earlier source in precedence order wins a name collision; a lower
-    source can still contribute a name no higher source defines."""
+    source can still contribute a name no higher source defines. Collisions are
+    keyed case-insensitively so mixed-case shadows never clobber each other on
+    case-insensitive filesystems such as macOS APFS."""
     plan, collisions = {}, {}
-    external = external_names()
+    canonical_name = {}
+    external_folded = {n.casefold() for n in external_names()}
     for src in sources:  # already sorted by priority
         for name, path in source_skills(src).items():
-            collisions.setdefault(name, []).append(src["id"])
-            if name in external:  # another installer owns this link; never mount over it
+            key = name.casefold()
+            winner_name = canonical_name.setdefault(key, name)
+            collisions.setdefault(winner_name, []).append(src["id"])
+            if key in external_folded:  # another installer owns this link; never mount over it
                 continue
-            if name not in plan:
-                plan[name] = (src, path)
+            if winner_name not in plan:
+                plan[winner_name] = (src, path)
     collisions = {n: owners for n, owners in collisions.items() if len(owners) > 1}
     return plan, collisions
 
@@ -1110,9 +1125,11 @@ def cmd_promote(roots, sources, name, to_id):
         return cmd_promote_org(sources, name)
     if not to_id:
         sys.exit("usage: skillbox promote <name> --to <source-id>|org")
-    if name in collision_map(sources):
-        owners = collision_map(sources)[name]
-        sys.exit(f"'{name}' is shadowed across sources {owners}; resolve the collision "
+    collisions = collision_map(sources)
+    colliding = next((owners for cname, owners in collisions.items()
+                      if cname.casefold() == name.casefold()), None)
+    if colliding:
+        sys.exit(f"'{name}' is shadowed across sources {colliding}; resolve the collision "
                  f"first (e.g. rename one '{name}-mine'). Promoting a colliding name "
                  "would orphan a copy and misdirect the reverse.")
     src, path = resolve(name, sources)
@@ -1532,8 +1549,11 @@ def cmd_sync(roots, sources, no_pull=False):
         refuse("a source could not be updated", failures)
 
     def check_source_health(why):
+        # A clean local Git folder with no remote is enough to link skills.
+        # Pulling still needs an upstream; doctor --strict still reports the gap.
+        skip = {"SOURCE-NOT-GIT", "SOURCE-NO-UPSTREAM"} if no_pull else {"SOURCE-NOT-GIT"}
         problems = [f"{kind} {where}: {detail}" for kind, where, detail in source_git_problems(sources)
-                    if kind != "SOURCE-NOT-GIT"]
+                    if kind not in skip]
         if problems:
             refuse(why, problems)
 
@@ -1638,8 +1658,9 @@ def source_git_problems(sources):
     seen = set()
     for src in sources:
         path = src["path"]
-        if not path.exists():
-            problems.append(("SOURCE-MISSING", src["id"], f"{path} does not exist"))
+        if not path.is_dir():
+            why = "is not a folder" if path.exists() else "does not exist"
+            problems.append(("SOURCE-MISSING", src["id"], f"{path} {why}"))
             continue
         root = git_root(path)
         if not root:
@@ -1843,6 +1864,9 @@ def cmd_doctor(roots, sources, as_json=False, strict=False):
 
 def cmd_status(roots, sources, as_json=False):
     problems, installed, collisions, parity = doctor_problems(roots, sources)
+    missing_sources = [s for s in sources if not s["path"].is_dir()]
+    for s in missing_sources:
+        problems.append(("SOURCE-MISSING", s["id"], str(s["path"])))
     blocking = [p for p in problems if p[0] in _BLOCKING_DOCTOR_KINDS]
     warnings = [p for p in problems if p[0] not in _BLOCKING_DOCTOR_KINDS]
     parity_kinds = {"PARITY", "MISSING", "DRIFTED", "BROKEN", "MISSING-ROOT", "OCCUPIED"}
@@ -1881,6 +1905,7 @@ def cmd_status(roots, sources, as_json=False):
     else:
         root_names = ", ".join(roots.keys()) if roots else "none"
         source_names = ", ".join(s["id"] for s in sources) if sources else "none"
+        missing_note = f"; {len(missing_sources)} missing" if missing_sources else ""
         shadow_note = f" ({len(collisions)} shadow(s))" if collisions else ""
         parity_text = (
             "ok"
@@ -1889,7 +1914,7 @@ def cmd_status(roots, sources, as_json=False):
         )
         print(f"manifest: {MANIFEST}")
         print(f"roots:    {roots_present}/{len(roots)} present ({root_names})")
-        print(f"sources:  {len(sources)} configured ({source_names})")
+        print(f"sources:  {len(sources)} configured ({source_names}){missing_note}")
         print(f"skills:   {len(installed)} installed{shadow_note}")
         print(f"parity:   {parity_text}")
     return 0 if healthy else 1
@@ -1907,6 +1932,147 @@ def skill_description(path):
 
 
 # ── source management (manifest edits) ──────────────────────────────────────
+
+def _resolve_manifest_write_target(path):
+    """Resolve the real file to replace when updating an existing manifest.
+
+    Preserves a symlinked manifest (for example ~/.skillbox/skills.toml linked
+    to a tracked repo file) by targeting its resolved regular file, while
+    failing closed on broken, looping, non-regular, untrusted, or home-escaping
+    symlinks.
+    """
+    try:
+        orig_st = os.lstat(path)
+    except OSError as error:
+        sys.exit(f"cannot update manifest {path}: {error}")
+
+    uid = os.getuid()
+    if stat.S_ISLNK(orig_st.st_mode):
+        try:
+            raw_link = os.readlink(path)
+            target = path.resolve(strict=True)
+            target_st = os.lstat(target)
+        except (OSError, RuntimeError) as error:
+            sys.exit(f"cannot update manifest {path}: symlink target cannot be resolved ({error})")
+        if not stat.S_ISREG(target_st.st_mode):
+            sys.exit(f"cannot update manifest {path}: symlink target {target} is not a regular file")
+        if target_st.st_uid != uid:
+            sys.exit(f"cannot update manifest {path}: symlink target {target} is not owned by the current user")
+        if target_st.st_mode & 0o002:
+            sys.exit(f"cannot update manifest {path}: symlink target {target} is world-writable")
+        parent_dir = target.parent
+        try:
+            parent_st = os.lstat(parent_dir)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} cannot be inspected ({error})")
+        if not stat.S_ISDIR(parent_st.st_mode):
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} is not a directory")
+        if parent_st.st_uid != uid:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} is not owned by the current user")
+        if parent_st.st_mode & 0o002:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} is world-writable")
+        home = Path.home().resolve(strict=False)
+        manifest_parent = path.parent.resolve(strict=False)
+        if _is_within(manifest_parent, home) and not _is_within(target, home):
+            sys.exit(f"cannot update manifest {path}: symlink target {target} escapes home directory {home}")
+        return target, parent_dir, parent_st, target_st, orig_st, raw_link
+
+    if not stat.S_ISREG(orig_st.st_mode):
+        sys.exit(f"cannot update manifest {path}: expected a regular file")
+    if orig_st.st_uid != uid:
+        sys.exit(f"cannot update manifest {path}: not owned by the current user")
+    try:
+        parent_dir = path.parent.resolve(strict=True)
+        parent_st = os.lstat(parent_dir)
+    except (OSError, RuntimeError) as error:
+        sys.exit(f"cannot update manifest {path}: parent directory cannot be resolved ({error})")
+    return parent_dir / path.name, parent_dir, parent_st, orig_st, orig_st, None
+
+
+def _write_manifest_text(path, text):
+    """Atomically update an existing manifest, preserving a valid symlink."""
+    target, parent_dir, parent_st, target_st, orig_st, raw_link = _resolve_manifest_write_target(path)
+    mode = (stat.S_IMODE(target_st.st_mode) & 0o644) | 0o600
+    tmp_name = f".{target.name}.tmp.{secrets.token_hex(8)}"
+    parent_fd = None
+    tmp_created = False
+    try:
+        try:
+            parent_fd = _open_runtime_dir(parent_dir)
+            held_parent = os.fstat(parent_fd)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} cannot be opened safely ({error})")
+        if (not stat.S_ISDIR(held_parent.st_mode)
+                or held_parent.st_dev != parent_st.st_dev
+                or held_parent.st_ino != parent_st.st_ino):
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} changed while opening")
+        if raw_link is not None and (held_parent.st_uid != os.getuid() or held_parent.st_mode & 0o002):
+            sys.exit(f"cannot update manifest {path}: target directory {parent_dir} changed while opening")
+        try:
+            current_target = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target {target} changed before write ({error})")
+        if (not stat.S_ISREG(current_target.st_mode)
+                or current_target.st_dev != target_st.st_dev
+                or current_target.st_ino != target_st.st_ino):
+            sys.exit(f"cannot update manifest {path}: target {target} changed before write")
+
+        try:
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=parent_fd,
+            )
+            tmp_created = True
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if mode != 0o600:
+                    os.fchmod(handle.fileno(), mode)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: failed to stage replacement ({error})")
+
+        if raw_link is not None:
+            try:
+                now_link = os.lstat(path)
+                now_raw = os.readlink(path)
+            except OSError as error:
+                sys.exit(f"cannot update manifest {path}: symlink changed before replace ({error})")
+            if (not stat.S_ISLNK(now_link.st_mode)
+                    or now_link.st_dev != orig_st.st_dev
+                    or now_link.st_ino != orig_st.st_ino
+                    or now_raw != raw_link):
+                sys.exit(f"cannot update manifest {path}: symlink changed before replace")
+        try:
+            now_target = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: target {target} changed before replace ({error})")
+        if (not stat.S_ISREG(now_target.st_mode)
+                or now_target.st_dev != target_st.st_dev
+                or now_target.st_ino != target_st.st_ino):
+            sys.exit(f"cannot update manifest {path}: target {target} changed before replace")
+
+        try:
+            os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            tmp_created = False
+        except OSError as error:
+            sys.exit(f"cannot update manifest {path}: failed to replace target ({error})")
+    finally:
+        if tmp_created and parent_fd is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        if parent_fd is not None:
+            os.close(parent_fd)
+
 
 def _resolve_source_path(path):
     """A source path points at a skills dir (subfolders each holding SKILL.md).
@@ -1940,7 +2106,7 @@ def cmd_source_add(name, path, priority=None):
     existing = MANIFEST.read_text(encoding="utf-8")
     sep = "\n" if existing and not existing.endswith("\n") else ""
     updated = existing + sep + f"\n[sources.{_toml_key(name)}]\npath = {_toml_string(resolved)}\npriority = {priority}\n"
-    _atomic_write_text(MANIFEST, updated)
+    _write_manifest_text(MANIFEST, updated)
     n = len(source_skills({"path": resolved, "single_skill": None}))
     print(f"added source '{name}' (priority {priority}, {n} skills) -> {resolved}")
     print("nothing is linked yet: the next `skillbox sync` links every skill in it, except names that "
@@ -1979,7 +2145,7 @@ def cmd_source_rm(name):
     if start > 0 and lines[start - 1].strip() == "":  # drop the separating blank line we added
         start -= 1
     del lines[start:end]
-    _atomic_write_text(MANIFEST, "".join(lines))
+    _write_manifest_text(MANIFEST, "".join(lines))
     print(f"removed source '{name}' from {MANIFEST}")
     print("its skills stay linked until you run `skillbox rm <name>`; doctor lists them as UNMANAGED.")
 
@@ -2261,6 +2427,19 @@ def cmd_init(dry_run=False, force=False, as_json=False, source=None):
         if not n_skills:
             print("no skills there yet: make one with `skillbox new <name>`, or point at another "
                   "folder with `skillbox init --force --source PATH`")
+        source_root = Path(os.path.expanduser(source_path))
+        git_dir = source_root if (source_root / ".git").exists() else source_root.parent
+        if (git_dir / ".git").exists() or (git_dir / ".git").is_file():
+            upstream = subprocess.run(
+                ["git", "-C", str(git_dir), "rev-parse", "--abbrev-ref",
+                 "--symbolic-full-name", "@{u}"],
+                capture_output=True,
+                text=True,
+            )
+            if upstream.returncode != 0:
+                print("note: this source has no Git upstream; "
+                      "skillbox sync --no-pull can still link it, "
+                      "and skillbox doctor --strict will ask for a remote")
         print("next: skillbox sync --no-pull && skillbox doctor")
     return 0
 

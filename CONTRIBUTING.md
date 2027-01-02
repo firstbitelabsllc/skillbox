@@ -18,6 +18,8 @@ Skillbox is a zero-dependency Python 3.11+ CLI for managing local AI coding-agen
    bash tests/run_all.sh
    ```
 
+   The public-ready gate fails without a private word list. If you do not have one, run it as `SKILLBOX_PRIVATE_NAMES_OPTIONAL=1 bash tests/run_all.sh`.
+
 3. Run lint and syntax checks:
 
    ```sh

@@ -35,6 +35,14 @@ sb_setup() {
   SB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/skillbox-sb.XXXXXX")"
   SB_TMP="$(cd "$SB_TMP" && pwd -P)"  # canonicalize: strip TMPDIR's trailing slash + resolve /var->/private/var
   export SB_TMP
+  export HOME="$SB_TMP/home"
+  mkdir -p "$HOME"
+  export GIT_CONFIG_GLOBAL=/dev/null
+  export GIT_CONFIG_NOSYSTEM=1
+  export SKILLBOX_STATE_DIR="$SB_TMP/state"
+  mkdir -p "$SKILLBOX_STATE_DIR"
+  chmod 700 "$SKILLBOX_STATE_DIR"
+  unset SKILLBOX_PRIVATE_SUFFIXES SKILLBOX_DEFAULT_SOURCE SKILLBOX_ORG_REPO
   mkdir -p "$SB_TMP/roots/claude" "$SB_TMP/roots/agents" "$SB_TMP/roots/cursor" "$SB_TMP/roots/codex"
 
   # team source (priority 1): alpha, beta, shared

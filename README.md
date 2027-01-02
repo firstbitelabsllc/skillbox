@@ -102,7 +102,7 @@ skillbox init --dry-run                       # preview detected hosts and manif
 skillbox init --source ~/src/my-skills/skills # write ~/.skillbox/skills.toml
 ```
 
-`--source` takes your skills folder or the repository root above it. `init` also creates any skills folder a detected runtime does not have yet. The strict check in the next step expects the source to be a Git clone with everything committed and pushed.
+`--source` takes your skills folder or the repository root above it. `init` also creates any skills folder a detected runtime does not have yet. Use a Git clone with the skills committed: a local clone with no remote still links under `sync --no-pull`. The strict check in the next step also expects a branch that tracks an upstream, with everything committed and pushed.
 
 ### 3. Link and verify parity
 

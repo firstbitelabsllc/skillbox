@@ -309,6 +309,140 @@ class TestIdentityAndFailClosedCLI(SkillboxTestCase):
             res = self.run_cli("list")
             self.assertNotEqual(res.returncode, 0, f"{label} should fail closed")
 
+    def test_single_skill_and_relative_roots_fail_closed_before_disk_writes(self) -> None:
+        roots_dir = self.root / "roots"
+        r_claude = roots_dir / "claude"
+        r_claude.mkdir(parents=True)
+        solo = self.root / "solo-skill"
+        solo.mkdir()
+        (solo / "SKILL.md").write_text("---\nname: solo\ndescription: test\n---\n# solo\n", encoding="utf-8")
+
+        # single_skill traversal must fail before sync can write outside runtime root
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.evil]\npath = {json.dumps(str(solo))}\n"
+            "priority = 1\nsingle_skill = '../escaped-slot'\n"
+        )
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertNotEqual(sync_res.returncode, 0, "traversal single_skill unexpectedly succeeded")
+        self.assertIn("invalid skill name", sync_res.stderr)
+        self.assertFalse((roots_dir / "escaped-slot").exists())
+        self.assertFalse((roots_dir / "escaped-slot").is_symlink())
+
+        # Empty, absolute, spaced, and non-string single_skill values must all fail closed
+        bad_single_skills = [
+            ("empty", "''"),
+            ("absolute", "'/etc/passwd'"),
+            ("spaces", "'bad name'"),
+            ("int", "123"),
+            ("bool", "true"),
+        ]
+        for label, raw_val in bad_single_skills:
+            self.write_manifest(
+                f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+                f"[sources.evil]\npath = {json.dumps(str(solo))}\n"
+                f"priority = 1\nsingle_skill = {raw_val}\n"
+            )
+            res = self.run_cli("list")
+            self.assertNotEqual(res.returncode, 0, f"single_skill {label} should fail closed")
+
+        # Direct source_skills helper must also enforce require_name on single_skill
+        mod = _load_skillbox_module()
+        with self.assertRaises(SystemExit):
+            mod.source_skills({"path": solo, "single_skill": "../escaped-slot"})
+
+        # Relative [roots] paths must fail closed
+        for label, raw_root in (("relative", "'rel/claude'"), ("dotdot", "'../escaped-root'")):
+            self.write_manifest(
+                f"[roots]\nclaude = {raw_root}\n\n"
+                f"[sources.ok]\npath = {json.dumps(str(solo))}\npriority = 1\nsingle_skill = 'solo'\n"
+            )
+            res = self.run_cli("list")
+            self.assertNotEqual(res.returncode, 0, f"relative root {label} should fail closed")
+            self.assertIn("relative path", res.stderr)
+
+    def test_source_skills_rejects_invalid_directory_names(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_claude.mkdir(parents=True)
+        src = self.root / "plain-source"
+        _write_skill(src, "good-skill")
+        # Non-skill folder with spaces (no SKILL.md) must be ignored cleanly
+        (src / "my notes").mkdir()
+        (src / "my notes" / "README.md").write_text("notes\n", encoding="utf-8")
+
+        self.write_manifest(
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\n\n"
+            f"[sources.plain]\npath = {json.dumps(str(src))}\npriority = 1\n"
+        )
+        ok = self.run_cli("sync", "--no-pull")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue((r_claude / "good-skill").is_symlink())
+
+        # Any folder containing SKILL.md with an invalid skill name must fail closed before mounting
+        for bad_name in ("bad name", "-leading-dash", "foo..bar", "x" * 65):
+            bad_src = self.root / f"bad-src-{abs(hash(bad_name))}"
+            _write_skill(bad_src, "clean-peer")
+            _write_skill(bad_src, bad_name)
+            bad_root = self.root / f"bad-root-{abs(hash(bad_name))}"
+            bad_root.mkdir()
+            self.write_manifest(
+                f"[roots]\nclaude = {json.dumps(str(bad_root))}\n\n"
+                f"[sources.bad]\npath = {json.dumps(str(bad_src))}\npriority = 1\n"
+            )
+            res = self.run_cli("sync", "--no-pull")
+            self.assertNotEqual(res.returncode, 0, f"invalid dir {bad_name!r} should fail closed")
+            self.assertIn("invalid skill name", res.stderr)
+            self.assertEqual(list(bad_root.iterdir()), [], f"nothing should mount when {bad_name!r} fails")
+
+    def test_case_insensitive_collisions_shadow_without_clobbering_priority(self) -> None:
+        r_claude = self.root / "roots" / "claude"
+        r_codex = self.root / "roots" / "codex"
+        r_claude.mkdir(parents=True)
+        r_codex.mkdir(parents=True)
+
+        hi_src = self.root / "hi-src"
+        lo_src = self.root / "lo-src"
+        other_src = self.root / "other-src"
+        hi_skill = _write_skill(hi_src, "MySkill", "from high priority")
+        _write_skill(lo_src, "myskill", "from low priority")
+        _write_skill(lo_src, "myexternal", "should not override external")
+        other_src.mkdir()
+
+        self.write_manifest(
+            "external = ['MyExternal']\n\n"
+            f"[roots]\nclaude = {json.dumps(str(r_claude))}\ncodex = {json.dumps(str(r_codex))}\n\n"
+            f"[sources.hi]\npath = {json.dumps(str(hi_src))}\npriority = 1\n\n"
+            f"[sources.lo]\npath = {json.dumps(str(lo_src))}\npriority = 10\n\n"
+            f"[sources.other]\npath = {json.dumps(str(other_src))}\npriority = 20\n"
+        )
+
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+        self.assertIn("1 skills resolved", sync_res.stdout)
+
+        # Winning high-priority target must stay mounted without being clobbered by lower-priority myskill
+        for root in (r_claude, r_codex):
+            entries = [p.name for p in root.iterdir()]
+            self.assertEqual(entries, ["MySkill"])
+            self.assertEqual(os.readlink(root / "MySkill"), str(hi_skill))
+
+        # Non-strict doctor must be clean (0 blocking, 0 DRIFTED) while surfacing SHADOWED
+        doc_res = self.run_cli("doctor", "--json")
+        self.assertEqual(doc_res.returncode, 0, doc_res.stdout)
+        doc = json.loads(doc_res.stdout)
+        self.assertEqual(doc["blocking"], 0, doc["problems"])
+        kinds = {p["kind"] for p in doc["problems"]}
+        self.assertNotIn("DRIFTED", kinds)
+        shadowed = [p for p in doc["problems"] if p["kind"] == "SHADOWED"]
+        self.assertEqual(len(shadowed), 1, doc["problems"])
+        self.assertEqual(shadowed[0]["where"], "MySkill")
+        self.assertIn("hi wins; shadowed: ['lo']", shadowed[0]["detail"])
+
+        # Promoting the lower-priority mixed-case shadow must also be refused
+        promo = self.run_cli("promote", "myskill", "--to", "other")
+        self.assertNotEqual(promo.returncode, 0)
+        self.assertIn("shadowed across sources", promo.stderr)
+
 
 class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
     def _setup_two_repos(self) -> tuple[Path, Path, Path, Path]:
@@ -452,6 +586,199 @@ class TestScrubPromoteSourceAndGitViews(SkillboxTestCase):
         after = self.manifest.read_text(encoding="utf-8")
         self.assertNotIn("[sources.coworker]", after)
         self.assertIn("# trailing user comment", after)
+
+    def test_source_add_rm_preserves_symlinked_manifest(self) -> None:
+        import stat
+
+        self._setup_two_repos()
+        base_manifest = self.manifest.read_text(encoding="utf-8") + "\n# keep this comment\n"
+        extra = self.root / "extra-repo"
+        _write_skill(extra / "skills", "bonus")
+
+        # 1. Absolute symlink inside $HOME preserves symlink and safe target permissions (0o644)
+        dotfiles = self.home / "dotfiles"
+        dotfiles.mkdir(parents=True)
+        tracked = dotfiles / "skills.toml"
+        tracked.write_text(base_manifest, encoding="utf-8")
+        os.chmod(tracked, 0o644)
+
+        dot_skillbox = self.home / ".skillbox"
+        dot_skillbox.mkdir(parents=True)
+        linked = dot_skillbox / "skills.toml"
+        linked.symlink_to(tracked)
+
+        add_res = self.run_cli("source", "add", "coworker", str(extra), manifest=linked)
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        self.assertTrue(linked.is_symlink(), "source add replaced symlink with regular file")
+        self.assertEqual(os.readlink(linked), str(tracked))
+        self.assertIn("[sources.coworker]", tracked.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(os.lstat(tracked).st_mode), 0o644)
+        self.assertEqual(list(dot_skillbox.glob(".skills.toml.tmp.*")), [])
+        self.assertEqual(list(dotfiles.glob(".skills.toml.tmp.*")), [])
+
+        rm_res = self.run_cli("source", "rm", "coworker", manifest=linked)
+        self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
+        self.assertTrue(linked.is_symlink(), "source rm replaced symlink with regular file")
+        self.assertEqual(os.readlink(linked), str(tracked))
+        tracked_after = tracked.read_text(encoding="utf-8")
+        self.assertNotIn("[sources.coworker]", tracked_after)
+        self.assertIn("# keep this comment", tracked_after)
+        self.assertEqual(stat.S_IMODE(os.lstat(tracked).st_mode), 0o644)
+
+        # 2. Chained relative symlinks inside $HOME preserve every link spelling and target mode (0o600)
+        repo_dir = self.home / "repo"
+        config_dir = self.home / "config"
+        repo_dir.mkdir(parents=True)
+        config_dir.mkdir(parents=True)
+        rel_target = repo_dir / "skills.toml"
+        rel_target.write_text(base_manifest, encoding="utf-8")
+        os.chmod(rel_target, 0o600)
+
+        mid_link = config_dir / "skills.toml"
+        mid_link.symlink_to(os.path.join("..", "repo", "skills.toml"))
+        chained = dot_skillbox / "chained.toml"
+        chained.symlink_to(os.path.join("..", "config", "skills.toml"))
+
+        add_chain = self.run_cli("source", "add", "partner", str(extra), manifest=chained)
+        self.assertEqual(add_chain.returncode, 0, add_chain.stderr)
+        self.assertTrue(chained.is_symlink())
+        self.assertTrue(mid_link.is_symlink())
+        self.assertEqual(os.readlink(chained), os.path.join("..", "config", "skills.toml"))
+        self.assertEqual(os.readlink(mid_link), os.path.join("..", "repo", "skills.toml"))
+        self.assertIn("[sources.partner]", rel_target.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(os.lstat(rel_target).st_mode), 0o600)
+
+        rm_chain = self.run_cli("source", "rm", "partner", manifest=chained)
+        self.assertEqual(rm_chain.returncode, 0, rm_chain.stderr)
+        self.assertTrue(chained.is_symlink())
+        self.assertTrue(mid_link.is_symlink())
+        self.assertNotIn("[sources.partner]", rel_target.read_text(encoding="utf-8"))
+
+        # 3. Custom SKILLBOX_MANIFEST symlink outside $HOME still works for user-owned targets
+        custom_dir = self.root / "tracked-custom"
+        custom_dir.mkdir()
+        custom_target = custom_dir / "skills.toml"
+        custom_target.write_text(base_manifest, encoding="utf-8")
+        custom_link = self.root / "custom-link.toml"
+        custom_link.symlink_to(custom_target)
+
+        add_custom = self.run_cli("source", "add", "custom", str(extra), manifest=custom_link)
+        self.assertEqual(add_custom.returncode, 0, add_custom.stderr)
+        self.assertTrue(custom_link.is_symlink())
+        self.assertIn("[sources.custom]", custom_target.read_text(encoding="utf-8"))
+        rm_custom = self.run_cli("source", "rm", "custom", manifest=custom_link)
+        self.assertEqual(rm_custom.returncode, 0, rm_custom.stderr)
+        self.assertTrue(custom_link.is_symlink())
+        self.assertNotIn("[sources.custom]", custom_target.read_text(encoding="utf-8"))
+
+    def test_source_add_rm_fails_closed_on_broken_looping_and_escaping_manifest_symlinks(self) -> None:
+        self._setup_two_repos()
+        base_manifest = self.manifest.read_text(encoding="utf-8")
+        extra = self.root / "extra-repo"
+        _write_skill(extra / "skills", "bonus")
+        dot_skillbox = self.home / ".skillbox"
+        dot_skillbox.mkdir(parents=True)
+
+        # 1. Symlink inside $HOME escaping outside $HOME must fail closed without touching either path
+        outside_dir = self.root / "outside"
+        outside_dir.mkdir()
+        outside_target = outside_dir / "skills.toml"
+        outside_target.write_text(base_manifest, encoding="utf-8")
+        escaping = dot_skillbox / "escaping.toml"
+        escaping.symlink_to(os.path.relpath(outside_target, dot_skillbox))
+
+        add_esc = self.run_cli("source", "add", "coworker", str(extra), manifest=escaping)
+        self.assertNotEqual(add_esc.returncode, 0)
+        self.assertIn("escapes home directory", add_esc.stderr)
+        self.assertTrue(escaping.is_symlink())
+        self.assertEqual(outside_target.read_text(encoding="utf-8"), base_manifest)
+        self.assertEqual(list(outside_dir.glob(".skills.toml.tmp.*")), [])
+
+        rm_esc = self.run_cli("source", "rm", "team", manifest=escaping)
+        self.assertNotEqual(rm_esc.returncode, 0)
+        self.assertIn("escapes home directory", rm_esc.stderr)
+        self.assertTrue(escaping.is_symlink())
+        self.assertEqual(outside_target.read_text(encoding="utf-8"), base_manifest)
+
+        # 2. Broken/dangling symlink fails closed in both CLI and helper without creating target
+        missing_target = self.home / "missing-skills.toml"
+        broken = dot_skillbox / "broken.toml"
+        broken.symlink_to(missing_target)
+        add_broken = self.run_cli("source", "add", "coworker", str(extra), manifest=broken)
+        self.assertNotEqual(add_broken.returncode, 0)
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse(missing_target.exists())
+
+        mod = _load_skillbox_module()
+        with self.assertRaises(SystemExit):
+            mod._write_manifest_text(broken, base_manifest)
+        self.assertTrue(broken.is_symlink())
+        self.assertFalse(missing_target.exists())
+
+        # 3. Symlink loop fails closed in both CLI and helper
+        loop_a = dot_skillbox / "loop-a.toml"
+        loop_b = dot_skillbox / "loop-b.toml"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        add_loop = self.run_cli("source", "add", "coworker", str(extra), manifest=loop_a)
+        self.assertNotEqual(add_loop.returncode, 0)
+        with self.assertRaises(SystemExit):
+            mod._write_manifest_text(loop_a, base_manifest)
+        self.assertTrue(loop_a.is_symlink())
+        self.assertTrue(loop_b.is_symlink())
+
+        # 4. Symlink to non-regular targets (directory and FIFO) fail closed without opening/blocking
+        dir_target = self.home / "manifest-dir"
+        dir_target.mkdir()
+        dir_link = dot_skillbox / "dir-link.toml"
+        dir_link.symlink_to(dir_target)
+        with self.assertRaises(SystemExit) as dir_ctx:
+            mod._write_manifest_text(dir_link, base_manifest)
+        self.assertIn("not a regular file", str(dir_ctx.exception))
+        self.assertTrue(dir_link.is_symlink())
+
+        fifo_target = self.home / "manifest.fifo"
+        os.mkfifo(fifo_target)
+        fifo_link = dot_skillbox / "fifo-link.toml"
+        fifo_link.symlink_to(fifo_target)
+        with self.assertRaises(SystemExit) as fifo_ctx:
+            mod._write_manifest_text(fifo_link, base_manifest)
+        self.assertIn("not a regular file", str(fifo_ctx.exception))
+        self.assertTrue(fifo_link.is_symlink())
+
+        # 5. World-writable symlink target or target directory fails closed
+        ww_dir = self.home / "ww-target-dir"
+        ww_dir.mkdir()
+        ww_file = ww_dir / "skills.toml"
+        ww_file.write_text(base_manifest, encoding="utf-8")
+        os.chmod(ww_file, 0o666)
+        ww_file_link = dot_skillbox / "ww-file.toml"
+        ww_file_link.symlink_to(ww_file)
+        try:
+            add_ww_file = self.run_cli("source", "add", "coworker", str(extra), manifest=ww_file_link)
+            self.assertNotEqual(add_ww_file.returncode, 0)
+            self.assertIn("world-writable", add_ww_file.stderr)
+            self.assertEqual(ww_file.read_text(encoding="utf-8"), base_manifest)
+
+            os.chmod(ww_file, 0o600)
+            os.chmod(ww_dir, 0o777)
+            add_ww_dir = self.run_cli("source", "add", "coworker", str(extra), manifest=ww_file_link)
+            self.assertNotEqual(add_ww_dir.returncode, 0)
+            self.assertIn("world-writable", add_ww_dir.stderr)
+            self.assertEqual(ww_file.read_text(encoding="utf-8"), base_manifest)
+        finally:
+            os.chmod(ww_dir, 0o700)
+            os.chmod(ww_file, 0o600)
+
+        # 6. Symlink to another user's file (e.g. /etc/hosts when non-root) fails closed
+        etc_hosts = Path("/etc/hosts")
+        if os.getuid() != 0 and etc_hosts.is_file():
+            foreign_link = self.root / "foreign-link.toml"
+            foreign_link.symlink_to(etc_hosts)
+            with self.assertRaises(SystemExit) as foreign_ctx:
+                mod._write_manifest_text(foreign_link, base_manifest)
+            self.assertIn("not owned by the current user", str(foreign_ctx.exception))
+            self.assertTrue(foreign_link.is_symlink())
 
     def test_dotted_source_names_inline_comments_and_hidden_skill_dirs(self) -> None:
         _, _, team_repo, _ = self._setup_two_repos()
@@ -1014,6 +1341,40 @@ class TestHeadlessScaleAndDemo(SkillboxTestCase):
         self.assertEqual(doc["problems"], [])
         # Measured at 3 to 4 seconds of CPU on a Mac with a load of 80 to 170.
         self.assertLess(cpu_used, 20.0, f"150x6 sync+status+strict doctor used {cpu_used:.2f}s of CPU")
+
+    def test_sync_no_pull_links_local_git_source_without_upstream(self) -> None:
+        source = self.root / "local-skills"
+        skills = source / "skills"
+        _write_skill(skills, "hello")
+        _git(source, "init", "-q", "-b", "main")
+        _git(source, "add", "-A")
+        _git(source, "commit", "-q", "-m", "seed")
+
+        for relative in (".claude/skills", ".agents/skills", ".cursor/skills"):
+            (self.home / relative).mkdir(parents=True)
+
+        init_res = self.run_cli("init", "--source", str(skills))
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        self.assertIn("no Git upstream", init_res.stdout)
+
+        refused = self.run_cli("sync")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("SOURCE-NO-UPSTREAM", refused.stderr + refused.stdout)
+
+        sync_res = self.run_cli("sync", "--no-pull")
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr + sync_res.stdout)
+        self.assertIn("linked=3", sync_res.stdout)
+        link = self.home / ".claude" / "skills" / "hello"
+        self.assertTrue(link.is_symlink(), link)
+        self.assertTrue((link / "SKILL.md").samefile(skills / "hello" / "SKILL.md"))
+
+        status_res = self.run_cli("status")
+        self.assertEqual(status_res.returncode, 0, status_res.stderr)
+        self.assertIn("skills:   1 installed", status_res.stdout)
+
+        strict = self.run_cli("doctor", "--strict")
+        self.assertNotEqual(strict.returncode, 0, strict.stdout)
+        self.assertIn("SOURCE-NO-UPSTREAM", strict.stdout)
 
     def test_examples_demo_end_to_end(self) -> None:
         res = subprocess.run(

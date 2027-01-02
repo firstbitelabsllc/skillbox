@@ -111,6 +111,14 @@ assert list(data["roots"].keys()) == ["claude", "codex", "cursor"], data["roots"
 assert data["used_fallback"] is True
 ' "$empty_json"
 
+# A string `license` needs setuptools 77 (PEP 639), so the build must ask for it.
+sb_ok "build-system requires setuptools >= 77" python3 -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    requires = tomllib.load(f)["build-system"]["requires"]
+assert "setuptools>=77" in requires, requires
+' "$REPO_ROOT/pyproject.toml"
+
 # ── 4. Package wrapper (`python3 -m skillbox`) + README em-dash gate ────────
 bin_ver="$(sb_skillbox --version)"
 mod_ver="$(PYTHONPATH="$REPO_ROOT" python3 -m skillbox --version)"

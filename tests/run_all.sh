@@ -11,11 +11,12 @@ for t in test_*.sh; do
   bash "$t" || { fail=$((fail + 1)); printf '*** %s FAILED ***\n' "$t"; }
 done
 
-if [ -f test_unit.py ]; then
-  printf '\n════════ test_unit.py ════════\n'
+for t in test_*.py; do
+  [ -f "$t" ] || continue
+  printf '\n════════ %s ════════\n' "$t"
   ran=$((ran + 1))
-  python3 test_unit.py || { fail=$((fail + 1)); printf '*** test_unit.py FAILED ***\n'; }
-fi
+  python3 "$t" || { fail=$((fail + 1)); printf '*** %s FAILED ***\n' "$t"; }
+done
 
 printf '\n────────────────────────────\n'
 if [ "$fail" -eq 0 ]; then
